@@ -5,6 +5,9 @@
 	import { matches } from '#lib/k8s/format.js';
 	import { isTyping, plain, useKeys } from '#lib/keys.svelte.js';
 	import Search from '@lucide/svelte/icons/search';
+	import Moon from '@lucide/svelte/icons/moon';
+	import Sun from '@lucide/svelte/icons/sun';
+	import { theme, toggleTheme } from '#lib/theme.svelte.js';
 	import Cloud from '@lucide/svelte/icons/cloud';
 	import CloudCog from '@lucide/svelte/icons/cloud-cog';
 	import Cloudy from '@lucide/svelte/icons/cloudy';
@@ -53,7 +56,7 @@
 				{ name: 'GitHub', description: 'Actions pipelines', icon: GitBranch, href: '/github', key: 'g' },
 				{ name: 'GitLab', description: 'GitLab CI pipelines', icon: GitMerge },
 				{ name: 'Jenkins', description: 'Jobs and builds', icon: InfinityIcon },
-				{ name: 'Argo CD', description: 'GitOps deployments', icon: Rocket }
+				{ name: 'Argo CD', description: 'Sync apps in a cluster', icon: Rocket, href: '/k8s?tab=apps' }
 			]
 		}
 	];
@@ -159,6 +162,15 @@
 			{#if !query}<span class="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2"><Kbd>/</Kbd></span>{/if}
 		</div>
 		<span class="text-muted-foreground hidden text-xs whitespace-nowrap sm:inline"><Kbd>?</Kbd> shortcuts</span>
+		<button
+			class="text-muted-foreground hover:text-foreground hover:bg-muted -mx-1 rounded-md p-1.5"
+			onclick={toggleTheme}
+			aria-label={theme.mode === 'dark' ? 'Use light theme' : 'Use dark theme'}
+			title={theme.mode === 'dark' ? 'Light theme' : 'Dark theme'}
+			data-theme-toggle
+		>
+			{#if theme.mode === 'dark'}<Sun class="size-4" />{:else}<Moon class="size-4" />{/if}
+		</button>
 	</div>
 
 	{#if query && !shown.length}

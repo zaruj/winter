@@ -26,6 +26,9 @@ pub enum Error {
     #[error("{0}")]
     GitHub(String),
 
+    #[error("{0}")]
+    Argo(String),
+
     #[error("cannot save state: {0}")]
     State(String),
 

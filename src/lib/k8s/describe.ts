@@ -87,7 +87,7 @@ const selector = (sel: Obj | undefined) =>
 		.join(', ');
 
 /** Facts and tables for kinds kubectl knows; null for the rest. */
-function byKind(kind: string, o: Obj): Section[] | null {
+function byKind(kind: string, o: Obj, now: number): Section[] | null {
 	const spec = o.spec ?? {};
 	const status = o.status ?? {};
 	switch (kind) {
@@ -280,6 +280,51 @@ function byKind(kind: string, o: Obj): Section[] | null {
 				}
 			];
 		}
+		case 'Application': {
+			// Argo CD.
+			const sources = list(spec.sources).length ? list(spec.sources) : spec.source ? [spec.source] : [];
+			const op = status.operationState ?? {};
+			const auto = spec.syncPolicy?.automated;
+			return [
+				{
+					title: 'Application',
+					facts: facts([
+						['Project', spec.project],
+						['Sync', [status.sync?.status, status.sync?.revision ?? list(status.sync?.revisions).join(', ')].filter(Boolean).join(' · ')],
+						['Health', [status.health?.status, status.health?.message].filter(Boolean).join(' · ')],
+						['Destination', [spec.destination?.namespace, spec.destination?.name ?? spec.destination?.server].filter(Boolean).join(' @ ')],
+						['Auto-sync', auto ? ['on', auto.prune && 'prune', auto.selfHeal && 'self-heal'].filter(Boolean).join(', ') : 'off'],
+						['Sync options', list(spec.syncPolicy?.syncOptions).join(', ')],
+						['Last sync', op.phase ? `${op.phase}${op.finishedAt ? ` ${age(op.finishedAt, now)} ago` : ''} by ${op.operation?.initiatedBy?.automated ? 'auto-sync' : (op.operation?.initiatedBy?.username ?? '?')}` : ''],
+						['Message', op.message]
+					])
+				},
+				{
+					title: sources.length > 1 ? 'Sources' : 'Source',
+					table: {
+						columns: ['Repo', 'Path / chart', 'Revision'],
+						rows: sources.map((s) => [s.repoURL ?? '', s.path ?? s.chart ?? '', s.targetRevision ?? 'HEAD'])
+					}
+				},
+				{
+					title: 'Resources',
+					table: {
+						columns: ['Kind', 'Namespace', 'Name', 'Sync', 'Health'],
+						rows: list(status.resources).map((r) => [r.kind, r.namespace ?? '', r.name, r.status ?? '', r.health?.status ?? ''])
+					}
+				},
+				{
+					title: 'History',
+					table: {
+						columns: ['ID', 'Revision', 'Deployed'],
+						rows: list(status.history)
+							.slice(-10)
+							.reverse()
+							.map((h) => [str(h.id), str(h.revision ?? list(h.revisions).join(', ')).slice(0, 12), h.deployedAt ? `${age(h.deployedAt, now)} ago` : ''])
+					}
+				}
+			];
+		}
 		default:
 			return null;
 	}
@@ -306,7 +351,7 @@ export function describe(o: Obj, now: number): Section[] {
 			])
 		}
 	];
-	const known = byKind(o.kind ?? '', o);
+	const known = byKind(o.kind ?? '', o, now);
 	if (known) sections.push(...known);
 	else sections.push(...[scalars('Spec', o.spec), scalars('Status', o.status)].filter((s): s is Section => s !== null));
 

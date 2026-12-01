@@ -9,16 +9,18 @@ use serde::Serialize;
 use tauri::State;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use winter_core::aws::{
-    Aws, Bucket, CostOverview, DbInstance, EbsVolume, Ec2Instance, EksCluster, HostedZone,
-    Identity, LoadBalancer, MskCluster, ProfileInfo, Section, SecurityGroup, Vpc,
+    Aws, Bucket, CostOverview, DbInstance, DnsRecord, EbsVolume, Ec2Instance, EksCluster,
+    FlowUpdate, HostedZone, Identity, LoadBalancer, MskCluster, ProfileInfo, RecordRef, Section,
+    SecurityGroup, Vpc,
 };
 use winter_core::github::{Account, GitHub, Job, Repo, Run, RunsPage, Workflow};
 use winter_core::k8s::{
-    Change, ClusterInfo, Clusters, ConfigMap, ConfigMapSummary, ContextInfo, Deployment,
-    DeploymentSummary, Ingress, IngressSummary, LogRequest, Namespace, NamespaceSummary, Node,
-    NodeDetail, NodeSummary, NodeUsage, Object, ObjectView, PersistentVolumeClaim, Pod, PodSummary,
-    PvcSummary, ResourceKind, Secret, SecretSummary, Service, ServiceSummary, ShellRequest,
-    StreamId, TablePage, TableRow,
+    AppRef, AppSummary, Application, Change, ClusterInfo, Clusters, ConfigMap, ConfigMapSummary,
+    ContextInfo, Deployment, DeploymentSummary, ForwardTarget, Ingress, IngressSummary, LogRequest,
+    Namespace, NamespaceSummary, Node, NodeDetail, NodeStats, NodeSummary, NodeUsage, Object,
+    ObjectView, PersistentVolumeClaim, Pod, PodSummary, PodUsage, PortForward, PvcSummary,
+    ResourceKind, Secret, SecretSummary, Service, ServiceSummary, ShellRequest, StreamId,
+    SyncOptions, SyncStep, TablePage, TableRow,
 };
 use winter_core::terminal::{SessionId, ShellCommand, Size, Terminals};
 use winter_core::terminal_profile::TerminalProfile;
@@ -99,6 +101,61 @@ pub async fn k8s_node_usage(
     Ok(clusters.node_usage(&context).await?)
 }
 
+/// The kubelet's stats for a node; null when they cannot be read (e.g. no `nodes/proxy` access).
+#[tauri::command]
+pub async fn k8s_node_stats(
+    clusters: State<'_, Clusters>,
+    context: String,
+    name: String,
+) -> CommandResult<Option<NodeStats>> {
+    Ok(clusters.node_stats(&context, &name).await?)
+}
+
+/// Pod CPU and memory from metrics-server; null when the cluster has none.
+#[tauri::command]
+pub async fn k8s_pod_usage(
+    clusters: State<'_, Clusters>,
+    context: String,
+    namespace: Option<String>,
+) -> CommandResult<Option<Vec<PodUsage>>> {
+    Ok(clusters.pod_usage(&context, namespace.as_deref()).await?)
+}
+
+/// Forwards a local port to a pod or service port; stop it with `k8s_stream_stop`.
+#[tauri::command]
+pub async fn k8s_port_forward(
+    clusters: State<'_, Clusters>,
+    context: String,
+    target: ForwardTarget,
+    local_port: Option<u16>,
+) -> CommandResult<PortForward> {
+    Ok(clusters
+        .start_port_forward(&context, target, local_port)
+        .await?)
+}
+
+/// Every port forward running, in any cluster.
+#[tauri::command]
+pub fn k8s_port_forwards(clusters: State<'_, Clusters>) -> Vec<PortForward> {
+    clusters.port_forwards()
+}
+
+/// Opens an http(s) URL in the default browser (an ingress, a forwarded port).
+#[tauri::command]
+pub fn open_web_url(url: String) -> CommandResult<()> {
+    let allowed = (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() > "https://".len()
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control());
+    if !allowed {
+        return Err(winter_core::Error::Kube(format!("not a web URL: {url}")).into());
+    }
+    std::process::Command::new("/usr/bin/open")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| CommandError::internal(&e))?;
+    Ok(())
+}
+
 async fn list_cluster<K, T>(
     clusters: &Clusters,
     context: &str,
@@ -173,6 +230,26 @@ list_command!(k8s_ingresses, Ingress, IngressSummary);
 list_command!(k8s_pvcs, PersistentVolumeClaim, PvcSummary);
 list_command!(k8s_configmaps, ConfigMap, ConfigMapSummary);
 list_command!(k8s_secrets, Secret, SecretSummary);
+list_command!(k8s_argo_apps, Application, AppSummary);
+
+/// Syncs an Argo CD Application (and, with `options.children`, the apps it manages), reporting
+/// each step to `on_step`. Resolves when every sync was requested and parents have finished.
+#[tauri::command]
+pub async fn k8s_argo_sync(
+    clusters: State<'_, Clusters>,
+    context: String,
+    namespace: String,
+    name: String,
+    options: SyncOptions,
+    on_step: Channel<SyncStep>,
+) -> CommandResult<()> {
+    let app = AppRef { namespace, name };
+    Ok(clusters
+        .argo_sync(&context, &app, &options, |step| {
+            let _ = on_step.send(step);
+        })
+        .await?)
+}
 
 /// Every listable kind the cluster serves (for `:` resource search), including CRDs.
 #[tauri::command]
@@ -406,6 +483,34 @@ pub async fn aws_detail(
     id: String,
 ) -> CommandResult<Vec<Section>> {
     Ok(aws.detail(&profile, &region, &kind, &id).await?)
+}
+
+/// A Route 53 hosted zone's records (up to 1000).
+#[tauri::command]
+pub async fn aws_route53_records(
+    aws: State<'_, Aws>,
+    profile: String,
+    region: String,
+    zone_id: String,
+) -> CommandResult<Vec<DnsRecord>> {
+    Ok(aws.route53_records(&profile, &region, &zone_id).await?)
+}
+
+/// Follows a record to the load balancers, target groups and targets behind it, sending each
+/// step's findings as it goes (see `winter_core::aws::Aws::record_flow`).
+#[tauri::command]
+pub async fn aws_record_flow(
+    aws: State<'_, Aws>,
+    profile: String,
+    region: String,
+    record: RecordRef,
+    on_update: Channel<FlowUpdate>,
+) -> CommandResult<()> {
+    Ok(aws
+        .record_flow(&profile, &region, &record, |u| {
+            let _ = on_update.send(u);
+        })
+        .await?)
 }
 
 /// Spend this month and last, forecast, daily spend and top services (billed by AWS per call).

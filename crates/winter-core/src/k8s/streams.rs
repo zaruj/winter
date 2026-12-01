@@ -53,6 +53,7 @@ pub(super) struct Streams {
     next_id: AtomicU32,
     tasks: Arc<Mutex<HashMap<StreamId, AbortHandle>>>,
     shells: Arc<Mutex<HashMap<StreamId, Shell>>>,
+    forwards: Arc<Mutex<HashMap<StreamId, super::PortForward>>>,
 }
 
 impl Streams {
@@ -64,15 +65,41 @@ impl Streams {
     pub(super) fn spawn(&self, id: StreamId, task: impl Future<Output = ()> + Send + 'static) {
         let tasks = Arc::clone(&self.tasks);
         let shells = Arc::clone(&self.shells);
+        let forwards = Arc::clone(&self.forwards);
         let handle = tokio::spawn(async move {
             task.await;
             tasks.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             shells.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+            forwards
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
         });
         self.tasks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id, handle.abort_handle());
+    }
+}
+
+impl Streams {
+    pub(super) fn add_forward(&self, forward: super::PortForward) {
+        self.forwards
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(forward.id, forward);
+    }
+
+    pub(super) fn forwards(&self) -> Vec<super::PortForward> {
+        let mut all: Vec<_> = self
+            .forwards
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        all.sort_by_key(|f| f.id);
+        all
     }
 }
 
@@ -205,7 +232,8 @@ impl Clusters {
             .map_err(|e| Error::Kube(e.to_string()))
     }
 
-    /// Stops a log stream or closes a shell. Unknown ids are ignored: the stream may have ended.
+    /// Stops a log stream, closes a shell or ends a port forward. Unknown ids are ignored: the
+    /// stream may have ended.
     pub fn stop_stream(&self, id: StreamId) {
         if let Some(task) = self
             .streams
@@ -218,6 +246,11 @@ impl Clusters {
         }
         self.streams
             .shells
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+        self.streams
+            .forwards
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&id);

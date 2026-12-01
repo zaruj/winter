@@ -91,7 +91,7 @@ fn get(url: &str) -> Result<http::Request<Vec<u8>>> {
 }
 
 /// Object and namespace names never contain these, so refusing them keeps the URL intact.
-fn path_segment(s: &str) -> Result<&str> {
+pub(super) fn path_segment(s: &str) -> Result<&str> {
     let bad = s.is_empty()
         || s == "."
         || s == ".."

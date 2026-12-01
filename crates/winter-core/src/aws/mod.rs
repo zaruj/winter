@@ -8,6 +8,7 @@
 
 mod cost;
 mod detail;
+mod flow;
 mod inventory;
 mod profiles;
 mod resources;
@@ -25,6 +26,7 @@ use tokio::sync::{Mutex, OnceCell};
 
 pub use cost::{CostOverview, DailyCost, ServiceCost};
 pub use detail::{Section, Table};
+pub use flow::{DnsRecord, FlowEdge, FlowKind, FlowNode, FlowTone, FlowUpdate, RecordRef};
 pub use inventory::{Bucket, DbInstance, EbsVolume, HostedZone, MskCluster, SecurityGroup, Vpc};
 pub use profiles::{ProfileInfo, list_profiles};
 pub use resources::{

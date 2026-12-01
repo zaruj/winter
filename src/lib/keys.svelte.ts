@@ -97,3 +97,24 @@ export function back() {
 export function scrollToSelected(container: HTMLElement | undefined) {
 	container?.querySelector('[data-selected]')?.scrollIntoView({ block: 'nearest' });
 }
+
+/** Which part of a sidebar page the movement keys act on. `Tab` switches. */
+export type Zone = 'nav' | 'list';
+
+/** `Tab` or `Shift+Tab` alone: switch between the sidebar and the list. */
+export function isZoneSwitch(event: KeyboardEvent): boolean {
+	return event.key === 'Tab' && plain(event);
+}
+
+/**
+ * A key while the sidebar has the keys: a step through its items (`j` `k` `↓` `↑`, `g` `G` for
+ * first and last), `leave` to go back to the list (`Enter`, `l`, `→`, `Esc`), or null.
+ */
+export function navKey(event: KeyboardEvent): number | 'first' | 'last' | 'leave' | null {
+	if (plain(event) && event.key === 'g') return 'first';
+	if (plain(event) && event.key === 'G') return 'last';
+	const step = moveCursor(event, 1, 3, true);
+	if (step !== null) return step - 1;
+	if (plain(event) && ['Enter', 'l', 'ArrowRight', 'Escape'].includes(event.key)) return 'leave';
+	return null;
+}

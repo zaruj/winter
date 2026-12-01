@@ -28,7 +28,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time", "rt", "io-util", "process"] }
+tokio = { workspace = true, features = ["sync", "time", "rt", "io-util", "process", "net"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework.workspace = true

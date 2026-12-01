@@ -6,6 +6,7 @@
 		AwsKinds,
 		Bucket,
 		DbInstance,
+		DnsRecord,
 		EbsVolume,
 		Ec2Instance,
 		EksCluster,
@@ -189,6 +190,19 @@
 		}
 	};
 
+	/** A hosted zone's records, opened from the Route 53 list. */
+	export const RECORDS = {
+		columns: (): Column<DnsRecord>[] => [
+			{ header: 'Name', class: 'font-medium', max: 'max-w-64 xl:max-w-96', text: (r) => r.name },
+			{ header: 'Type', class: 'font-mono text-xs', text: (r) => r.type },
+			{ header: 'Value', cell: recordValue, max: 'max-w-72 xl:max-w-[32rem]' },
+			{ header: 'Routing', class: muted, hide: 'md', text: (r) => dash([r.routing, r.setIdentifier].filter(Boolean).join(' · ')) },
+			{ header: 'TTL', class: `${muted} text-right tabular-nums`, hide: 'sm', text: (r) => (r.ttl === null ? 'alias' : `${r.ttl}s`) }
+		],
+		key: (r: DnsRecord) => `${r.name}|${r.type}|${r.setIdentifier ?? ''}`,
+		search: (r: DnsRecord) => [r.name, r.type, r.alias, r.routing, r.setIdentifier, ...r.values]
+	};
+
 	/** The spec for a list; loosely typed, for code that handles every kind alike. */
 	export function specOf(kind: AwsKind): ListSpec<AwsKinds[AwsKind]> {
 		return specs[kind] as unknown as ListSpec<AwsKinds[AwsKind]>;
@@ -239,4 +253,12 @@
 
 {#snippet vpcState(v: Vpc)}
 	{@render dot(vpcTone(v.state), v.state)}
+{/snippet}
+
+{#snippet recordValue(r: DnsRecord)}
+	{#if r.alias}
+		<span class="text-muted-foreground" title={r.alias}>alias → <span class="text-foreground">{r.alias}</span></span>
+	{:else}
+		<span title={r.values.join('\n')}>{r.values.join(', ')}</span>
+	{/if}
 {/snippet}

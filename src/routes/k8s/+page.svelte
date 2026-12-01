@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import Kbd from '#lib/components/Kbd.svelte';
 	import * as Alert from '#lib/components/ui/alert/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -25,7 +26,10 @@
 		(contexts ?? []).filter((c) => matches(query, c.name, c.cluster, c.server, c.user))
 	);
 
-	const href = (c: ContextInfo) => `/k8s/cluster?context=${encodeURIComponent(c.name)}`;
+	/** `?tab=` (e.g. `apps` from the home page's Argo CD) opens that tab in the cluster. */
+	const tab = $derived(page.url.searchParams.get('tab'));
+	const href = (c: ContextInfo) =>
+		`/k8s/cluster?context=${encodeURIComponent(c.name)}${tab ? `&tab=${encodeURIComponent(tab)}` : ''}`;
 
 	async function load() {
 		error = null;

@@ -16,9 +16,6 @@ use super::resources::time;
 use super::{Aws, Ec2InstanceDetail, aws_error};
 use crate::{Error, Result};
 
-/// Route 53 records shown; big zones are cut here.
-const MAX_RECORDS: usize = 1000;
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Section {
@@ -1011,36 +1008,7 @@ impl Aws {
             .map_err(aws_error)?;
         let z = zone.hosted_zone().ok_or_else(|| not_found("zone", id))?;
 
-        let mut records = Vec::new();
-        let mut start: Option<(String, aws_sdk_route53::types::RrType, Option<String>)> = None;
-        loop {
-            let mut request = route53
-                .list_resource_record_sets()
-                .hosted_zone_id(id)
-                .max_items(300);
-            if let Some((name, kind, identifier)) = start.take() {
-                request = request
-                    .start_record_name(name)
-                    .start_record_type(kind)
-                    .set_start_record_identifier(identifier);
-            }
-            let page = request.send().await.map_err(aws_error)?;
-            records.extend(page.resource_record_sets().iter().cloned());
-            if !page.is_truncated() || records.len() >= MAX_RECORDS {
-                break;
-            }
-            match (page.next_record_name(), page.next_record_type()) {
-                (Some(name), Some(kind)) => {
-                    start = Some((
-                        name.to_owned(),
-                        kind.clone(),
-                        page.next_record_identifier().map(str::to_owned),
-                    ));
-                }
-                _ => break,
-            }
-        }
-        records.truncate(MAX_RECORDS);
+        let records = super::flow::zone_records(&route53, id).await?;
 
         let private = z.config().is_some_and(|c| c.private_zone());
         Ok(vec![

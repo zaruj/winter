@@ -11,6 +11,15 @@
 <script lang="ts">
 	// Renders details the same way everywhere: Kubernetes objects and AWS resources.
 	let { sections }: { sections: Section[] } = $props();
+
+	/** Values longer than this get a line of their own instead of a pill. */
+	const LONG = 48;
+
+	/** `app.kubernetes.io/name` → [`app.kubernetes.io/`, `name`], so the prefix can be quieter. */
+	function splitKey(key: string): [string, string] {
+		const slash = key.lastIndexOf('/');
+		return slash < 0 ? ['', key] : [key.slice(0, slash + 1), key.slice(slash + 1)];
+	}
 </script>
 
 {#each sections as section (section.title)}
@@ -49,13 +58,40 @@
 			{/if}
 		{/if}
 		{#if section.chips?.length}
-			<div class="flex flex-wrap gap-1">
-				{#each section.chips as [k, v] (k)}
-					<span class="bg-muted max-w-full truncate rounded px-1.5 py-px font-mono text-[10px]" title="{k}={v}">
-						{k}{v ? `=${v}` : ''}
-					</span>
-				{/each}
-			</div>
+			{@const short = section.chips.filter(([, v]) => v.length <= LONG)}
+			{@const long = section.chips.filter(([, v]) => v.length > LONG)}
+			{#if short.length}
+				<div class="flex flex-wrap gap-1.5" data-chips>
+					{#each short as [k, v] (k)}
+						{@const [prefix, name] = splitKey(k)}
+						<span
+							class="border-border/70 inline-flex max-w-full min-w-0 overflow-hidden rounded-md border font-mono text-[11px] leading-5 select-text"
+							title="{k}{v ? `=${v}` : ''}"
+							data-chip
+						>
+							<span class="bg-muted/60 min-w-0 truncate px-1.5">
+								{#if prefix}<span class="text-muted-foreground">{prefix}</span>{/if}<span class="text-foreground">{name}</span>
+							</span>
+							{#if v}
+								<span class="min-w-0 truncate border-l border-sky-500/25 bg-sky-500/10 px-1.5 font-medium text-sky-700 dark:text-sky-300">{v}</span>
+							{/if}
+						</span>
+					{/each}
+				</div>
+			{/if}
+			{#if long.length}
+				<dl class="mt-1.5 grid gap-1.5" data-chips-long>
+					{#each long as [k, v] (k)}
+						{@const [prefix, name] = splitKey(k)}
+						<div class="bg-muted/40 min-w-0 rounded-md border px-2 py-1 font-mono text-[11px]">
+							<dt class="truncate" title={k}>
+								{#if prefix}<span class="text-muted-foreground">{prefix}</span>{/if}<span>{name}</span>
+							</dt>
+							<dd class="text-muted-foreground line-clamp-3 break-all select-text" title={v}>{v}</dd>
+						</div>
+					{/each}
+				</dl>
+			{/if}
 		{/if}
 	</section>
 {/each}

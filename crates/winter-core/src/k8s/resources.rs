@@ -47,6 +47,8 @@ pub struct PodSummary {
     pub container_names: Vec<String>,
     /// From the `kubectl.kubernetes.io/default-container` annotation, else the first container.
     pub default_container: Option<String>,
+    /// TCP ports the containers declare, for port forwarding.
+    pub ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -187,6 +189,16 @@ impl From<Pod> for PodSummary {
             .filter(|name| container_names.contains(name))
             .or(container_names.first())
             .cloned();
+        let mut ports: Vec<u16> = pod
+            .spec
+            .iter()
+            .flat_map(|s| &s.containers)
+            .flat_map(|c| c.ports.iter().flatten())
+            .filter(|p| p.protocol.as_deref().unwrap_or("TCP") == "TCP")
+            .filter_map(|p| u16::try_from(p.container_port).ok())
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
         Self {
             namespace: namespace(&pod.metadata),
             name: name(&pod.metadata),
@@ -199,6 +211,7 @@ impl From<Pod> for PodSummary {
             created: created(&pod.metadata),
             container_names,
             default_container,
+            ports,
         }
     }
 }
@@ -467,6 +480,7 @@ mod tests {
                 created: Some("2026-01-02T03:04:05Z".into()),
                 container_names: vec!["a".into(), "b".into()],
                 default_container: Some("a".into()),
+                ports: vec![],
             }
         );
     }

@@ -3,7 +3,7 @@ import type { NamespacedKind, ResourceKind } from './api.js';
 import { LogDock } from './log-dock.svelte.js';
 
 /** A tab: one of the built-in kinds, or `custom` for any other kind picked with `:`. */
-export type Kind = 'namespaces' | NamespacedKind | 'nodes' | 'custom';
+export type Kind = 'namespaces' | NamespacedKind | 'nodes' | 'apps' | 'custom';
 
 export const KINDS: { kind: Kind; label: string }[] = [
 	{ kind: 'namespaces', label: 'Namespaces' },
@@ -14,7 +14,8 @@ export const KINDS: { kind: Kind; label: string }[] = [
 	{ kind: 'pvcs', label: 'PVCs' },
 	{ kind: 'configmaps', label: 'ConfigMaps' },
 	{ kind: 'secrets', label: 'Secrets' },
-	{ kind: 'nodes', label: 'Nodes' }
+	{ kind: 'nodes', label: 'Nodes' },
+	{ kind: 'apps', label: 'Argo CD apps' }
 ];
 
 /** The sidebar: kinds grouped as in most Kubernetes UIs. Number keys still follow `KINDS`. */
@@ -23,11 +24,13 @@ export const GROUPS: { label: string; kinds: Exclude<Kind, 'custom'>[] }[] = [
 	{ label: 'Workloads', kinds: ['deployments', 'pods'] },
 	{ label: 'Network', kinds: ['services', 'ingresses'] },
 	{ label: 'Storage', kinds: ['pvcs'] },
-	{ label: 'Config', kinds: ['configmaps', 'secrets'] }
+	{ label: 'Config', kinds: ['configmaps', 'secrets'] },
+	// Shown only when the cluster has Argo CD.
+	{ label: 'GitOps', kinds: ['apps'] }
 ];
 
 export const NAMESPACED = KINDS.map((k) => k.kind).filter(
-	(k): k is NamespacedKind => k !== 'namespaces' && k !== 'nodes' && k !== 'custom'
+	(k): k is NamespacedKind => k !== 'namespaces' && k !== 'nodes' && k !== 'apps' && k !== 'custom'
 );
 
 export const TABS: Kind[] = [...KINDS.map((k) => k.kind), 'custom'];

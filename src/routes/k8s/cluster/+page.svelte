@@ -15,6 +15,13 @@
 		streamNamespaces,
 		streamNodes,
 		streamTable,
+		streamArgoApps,
+		openWebUrl,
+		podUsage,
+		syncArgoApp,
+		type AppSummary,
+		type SyncOptions,
+		type SyncStep,
 		type ResourceKind,
 		type TableColumn,
 		type TableRow,
@@ -43,8 +50,25 @@
 	import { openLogs, openShell } from '#lib/k8s/pod-actions.js';
 	import { clusterView, GROUPS, KINDS, NAMESPACED, TABS, type Kind } from '#lib/k8s/view.svelte.js';
 	import CommandBar from '#lib/k8s/CommandBar.svelte';
+	import ArgoSync from '#lib/k8s/ArgoSync.svelte';
+	import PortForwardDialog from '#lib/k8s/PortForwardDialog.svelte';
+	import PortForwardList from '#lib/k8s/PortForwardList.svelte';
+	import { forwards, servicePorts } from '#lib/k8s/forwards.svelte.js';
+	import type { Usage } from '#lib/k8s/PodTable.svelte';
+	import type { ForwardTarget } from '#lib/k8s/api.js';
+	import ArrowLeftRight from '@lucide/svelte/icons/arrow-left-right';
+	import {
+		appKey,
+		descendants,
+		healthDot as appHealthDot,
+		phaseTone,
+		shortRevision,
+		syncDot,
+		treeOrder,
+		type AppRow
+	} from '#lib/k8s/argo.js';
 	import { builtinTab, withBuiltins, BUILTIN } from '#lib/k8s/command.js';
-	import { clamp, isTyping, moveCursor, plain, scrollToSelected, useKeys } from '#lib/keys.svelte.js';
+	import { clamp, isTyping, isZoneSwitch, moveCursor, navKey, plain, scrollToSelected, useKeys, type Zone } from '#lib/keys.svelte.js';
 	import ArrowLeft from '@lucide/svelte/icons/arrow-left';
 	import LoaderCircle from '@lucide/svelte/icons/loader-circle';
 	import RefreshCw from '@lucide/svelte/icons/refresh-cw';
@@ -60,8 +84,9 @@
 	import Network from '@lucide/svelte/icons/network';
 	import Puzzle from '@lucide/svelte/icons/puzzle';
 	import Server from '@lucide/svelte/icons/server';
+	import Rocket from '@lucide/svelte/icons/rocket';
 	import type { Component } from 'svelte';
-	import { onDestroy, tick, untrack } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 
 	const context = $derived(page.url.searchParams.get('context') ?? '');
@@ -91,6 +116,8 @@
 	let discovered = $state<ResourceKind[]>([]);
 	let discovering = $state(false);
 	const kinds = $derived(withBuiltins(discovered));
+	/** Kinds loaded, or loading, for this context and these namespaces. */
+	const started = new SvelteSet<Kind>();
 
 	const lists = {
 		namespaces: new ResourceList<NamespaceSummary>(),
@@ -102,10 +129,12 @@
 		configmaps: new ResourceList<ConfigMapSummary>(),
 		secrets: new ResourceList<SecretSummary>(),
 		nodes: new ResourceList<NodeSummary>(),
+		apps: new ResourceList<AppSummary>(),
 		custom: new ResourceList<TableRow>()
 	} satisfies {
 		namespaces: ResourceList<NamespaceSummary>;
 		nodes: ResourceList<NodeSummary>;
+		apps: ResourceList<AppSummary>;
 		custom: ResourceList<TableRow>;
 	} & {
 		[K in NamespacedKind]: ResourceList<NamespacedKinds[K]>;
@@ -135,8 +164,102 @@
 		nodes: lists.nodes.items.filter((n) =>
 			matches(query, n.name, n.status, n.internalIp, n.version, ...n.roles)
 		),
+		apps: appRows(lists.apps.items),
 		custom: lists.custom.items.filter((r) => matches(query, r.name, r.namespace, ...r.cells))
 	});
+
+	/**
+	 * Argo CD apps in the ticked namespaces: where the app lives (usually `argocd`) or where it
+	 * deploys to. As a tree (app of apps) unless searching.
+	 */
+	function appRows(apps: AppSummary[]): AppRow[] {
+		const inScope = apps.filter(
+			(a) => !selected.size || selected.has(a.namespace) || (!!a.destinationNamespace && selected.has(a.destinationNamespace))
+		);
+		if (!query.trim()) return treeOrder(inScope);
+		return inScope
+			.filter((a) => matches(query, a.name, a.namespace, a.project, a.sync, a.health, a.repo, a.path, a.destination))
+			.map((a) => ({ ...a, depth: 0 }));
+	}
+
+	/** The cluster has no Argo CD (its Application kind is not served). */
+	const argoMissing = $derived(/\b404\b|could not find the requested resource/i.test(lists.apps.error ?? ''));
+	/** The Argo CD tab shows once its list has loaded without "not found", or when open. */
+	const argoShown = $derived(
+		view.tab === 'apps' || lists.apps.items.length > 0 || (started.has('apps') && !lists.apps.loading && !argoMissing)
+	);
+
+	// --- Argo CD sync ------------------------------------------------------------------------
+
+	/** The app whose sync is being confirmed. */
+	let syncTarget = $state<AppSummary | null>(null);
+	let syncDialog: ArgoSync | undefined = $state();
+	interface SyncRun {
+		root: string;
+		options: SyncOptions;
+		/** Latest step per app, in the order they started. */
+		steps: SyncStep[];
+		done: boolean;
+		error: string | null;
+	}
+	let syncRun = $state<SyncRun | null>(null);
+
+	async function startSync(app: AppSummary, options: SyncOptions) {
+		syncTarget = null;
+		syncRun = { root: app.name, options, steps: [], done: false, error: null };
+		const run = syncRun;
+		try {
+			await syncArgoApp(context, { namespace: app.namespace, name: app.name }, options, (step) => {
+				const at = run.steps.findIndex((s) => s.app === step.app);
+				if (at === -1) run.steps.push(step);
+				else run.steps[at] = step;
+			});
+		} catch (e) {
+			run.error = String(e);
+		} finally {
+			run.done = true;
+		}
+	}
+
+	const stepName = (step: SyncStep) => step.app.slice(step.app.indexOf('/') + 1);
+
+	// --- pod usage, port forwards, opening ingresses ---------------------------------------
+
+	/** CPU and memory per pod (`namespace/name`) from metrics-server; null without it. */
+	let podUsageMap = $state<Map<string, Usage> | null>(null);
+
+	async function refreshPodUsage() {
+		const ctx = context;
+		const namespaces = selected.size ? [...selected] : [null];
+		try {
+			const found = await Promise.all(namespaces.map((ns) => podUsage(ctx, ns)));
+			if (ctx !== context) return;
+			podUsageMap = found.some((f) => f === null)
+				? null
+				: new Map(found.flat().map((u) => [`${u!.namespace}/${u!.name}`, u!]));
+		} catch {
+			if (ctx === context) podUsageMap = null;
+		}
+	}
+
+	/** Pod or service whose port forward is being set up (`f`). */
+	let forwardFor = $state<{ target: Omit<ForwardTarget, 'port'>; ports: number[] } | null>(null);
+	let forwardDialog: PortForwardDialog | undefined = $state();
+	/** The list of running forwards (`F`); `selectLast` right after starting one. */
+	let forwardList = $state<{ selectLast: boolean } | null>(null);
+	let forwardListView: PortForwardList | undefined = $state();
+	let actionError = $state<string | null>(null);
+
+	/** `o` on an ingress: its first host (https when it has TLS), else its address. */
+	function openIngress(ingress: IngressSummary) {
+		const host = ingress.hosts.find((h) => h && !h.includes('*')) ?? ingress.addresses[0];
+		if (!host) {
+			actionError = `${ingress.name} has no host or address yet`;
+			return;
+		}
+		actionError = null;
+		openWebUrl(`${ingress.tls ? 'https' : 'http'}://${host}`).catch((e) => (actionError = String(e)));
+	}
 
 	// --- loading ---------------------------------------------------------------------------
 	// The tab on screen loads first and shows at once; the other kinds then load one at a time
@@ -144,8 +267,6 @@
 	// a tab that has not loaded yet starts it straight away. Every list stays live: after
 	// loading, the cluster's changes are applied as they happen.
 
-	/** Kinds loaded, or loading, for this context and these namespaces. */
-	const started = new SvelteSet<Kind>();
 	/** Kinds still to load in the background, in order. */
 	let queue: Kind[] = [];
 	let pumping = false;
@@ -184,6 +305,8 @@
 			case 'nodes':
 				refreshUsage();
 				return lists.nodes.load((sink) => streamNodes(context, sink));
+			case 'apps':
+				return lists.apps.load((sink) => streamArgoApps(context, sink));
 			case 'custom':
 				return loadCustom();
 			default:
@@ -259,6 +382,8 @@
 			selected.add(namespace);
 		}
 		const tab = builtinTab(kind);
+		// `:ns argocd` filters by argocd and stays here, like picking the namespace alone.
+		if (tab === 'namespaces' && namespace) return;
 		if (tab) {
 			view.tab = tab;
 			return;
@@ -271,6 +396,13 @@
 			startKind('custom');
 		}
 		view.tab = 'custom';
+	}
+
+	/** Filters by one namespace (`:argocd`), staying on the current tab. */
+	function filterNamespace(namespace: string) {
+		commandOpen = false;
+		selected.clear();
+		selected.add(namespace);
 	}
 
 	/** Connects, shows the tab on screen, then loads the rest; all share the one connection. */
@@ -308,6 +440,8 @@
 	$effect(() => {
 		context;
 		untrack(() => {
+			const asked = page.url.searchParams.get('tab');
+			if (asked && TABS.includes(asked as Kind) && asked !== 'custom') view.tab = asked as Kind;
 			for (const list of Object.values(lists)) list.reset();
 			customColumns = [];
 			usage = null;
@@ -332,7 +466,23 @@
 	// A tab that has not loaded yet loads as soon as it is opened.
 	$effect(() => {
 		const tab = view.tab;
-		untrack(() => ensure(tab));
+		untrack(() => {
+			ensure(tab);
+			actionError = null;
+		});
+	});
+
+	// Pod usage too, while the pods are on screen (again when the namespaces change).
+	$effect(() => {
+		if (view.tab !== 'pods') return;
+		scopeKey;
+		untrack(refreshPodUsage);
+		const timer = setInterval(refreshPodUsage, 15_000);
+		return () => clearInterval(timer);
+	});
+
+	onMount(() => {
+		forwards.refresh().catch(() => {});
 	});
 
 	// metrics-server has no watch; poll it while node usage is on screen.
@@ -398,11 +548,18 @@
 		pvcs: HardDrive,
 		configmaps: FileCog,
 		secrets: KeyRound,
+		apps: Rocket,
 		custom: Puzzle
 	};
 
 	/** Sidebar order, for `[` and `]`; the `:` kind only once something has been opened with `:`. */
-	const tabOrder = $derived<Kind[]>([...GROUPS.flatMap((g) => g.kinds), ...(view.custom ? (['custom'] as Kind[]) : [])]);
+	const tabOrder = $derived<Kind[]>([
+		...GROUPS.flatMap((g) => g.kinds).filter((k) => k !== 'apps' || argoShown),
+		...(view.custom ? (['custom'] as Kind[]) : [])
+	]);
+
+	/** Whether `j` / `k` move through the sidebar or the list; `Tab` switches. */
+	let zone = $state<Zone>('list');
 
 	function stepTab(by: number) {
 		const at = tabOrder.indexOf(view.tab);
@@ -431,6 +588,10 @@
 	// --- keys ------------------------------------------------------------------------------
 
 	useKeys((event) => {
+		// The sync dialog takes every key while it is open.
+		if (syncTarget) return syncDialog?.handleKey(event) ?? true;
+		if (forwardFor) return forwardDialog?.handleKey(event) ?? true;
+		if (forwardList) return forwardListView?.handleKey(event) ?? true;
 		const inFilter = event.target === filter;
 		if (inFilter) {
 			if (event.key === 'Escape') {
@@ -481,6 +642,18 @@
 		} else if (!inFilter && isTyping(event)) {
 			return;
 		}
+		if (!inFilter && isZoneSwitch(event)) {
+			zone = zone === 'nav' ? 'list' : 'nav';
+			return true;
+		}
+		if (!inFilter && zone === 'nav') {
+			const nav = navKey(event);
+			if (nav === 'leave') zone = 'list';
+			else if (nav === 'first') view.tab = tabOrder[0];
+			else if (nav === 'last') view.tab = tabOrder[tabOrder.length - 1];
+			else if (nav !== null) stepTab(nav);
+			if (nav !== null) return true;
+		}
 		if (!inFilter && detailsOpen && details?.handleKey(event)) return true;
 		if (!inFilter && view.panel && plain(event)) {
 			if (event.key === 'Escape') {
@@ -527,7 +700,24 @@
 		const ns = current('namespaces');
 		const pod = current('pods');
 		const node = current('nodes');
+		const app = current('apps');
+		const service = current('services');
+		const ingress = current('ingresses');
 		switch (event.key) {
+			case 'o':
+				if (ingress) openIngress(ingress);
+				return !!ingress;
+			case 'f':
+				if (pod) forwardFor = { target: { namespace: pod.namespace, kind: 'pod', name: pod.name }, ports: pod.ports };
+				else if (service)
+					forwardFor = {
+						target: { namespace: service.namespace, kind: 'service', name: service.name },
+						ports: servicePorts(service.ports)
+					};
+				return !!(pod || service);
+			case 'F':
+				forwardList = { selectLast: false };
+				return true;
 			case ':':
 				commandOpen = true;
 				// Suggestions need the cluster's kinds; ask now rather than after the queue.
@@ -549,7 +739,8 @@
 				if (ns) openNamespace(ns.name);
 				else if (node) openNode(node);
 				else if (pod) openLogs(context, pod);
-				return !!(ns || node || pod);
+				else if (app) view.panel = 'detail';
+				return !!(ns || node || pod || app);
 			case 'd':
 				if (!tabKind) return;
 				togglePanel('detail');
@@ -563,7 +754,8 @@
 				return !!pod;
 			case 's':
 				if (pod) openShell(context, pod);
-				return !!pod;
+				else if (app) syncTarget = app;
+				return !!(pod || app);
 			case '/':
 				filter?.focus();
 				return true;
@@ -660,6 +852,16 @@
 			{ header: 'Memory', hide: 'sm', cell: nodeMemory },
 			ageColumn()
 		] as Column<NodeSummary>[],
+		apps: [
+			{ header: 'Name', cell: appName },
+			{ header: 'Sync', cell: appSync },
+			{ header: 'Health', cell: appHealth },
+			{ header: 'Last sync', hide: 'sm', cell: appOperation },
+			{ header: 'Revision', class: 'text-muted-foreground font-mono text-xs', hide: 'md', text: (a) => shortRevision(a.revision) },
+			{ header: 'Destination', class: 'text-muted-foreground', hide: 'lg', max: 'max-w-64', text: (a) => a.destination },
+			{ header: 'Project', class: 'text-muted-foreground', hide: 'xl', text: (a) => a.project },
+			ageColumn()
+		] as Column<AppRow>[],
 		custom: [
 			...(view.custom?.namespaced && showNamespace
 				? [{ header: 'Namespace', class: 'text-muted-foreground', hide: 'md', text: (r: TableRow) => r.namespace ?? '-' }]
@@ -690,7 +892,7 @@
 		value={kind}
 		title="{label}{shortcut ? ` (${shortcut})` : ''}"
 		data-tab-trigger={kind}
-		class="data-active:bg-muted h-7 w-full flex-none justify-center gap-2 px-2 md:justify-start"
+		class="data-active:bg-muted group-data-[zone=active]/nav:data-active:shadow-[inset_2px_0_0_var(--foreground)] h-7 w-full flex-none justify-center gap-2 px-2 md:justify-start"
 	>
 		<Icon class="size-4 shrink-0" />
 		<span class="hidden min-w-0 flex-1 truncate text-left md:inline">{label}</span>
@@ -736,6 +938,47 @@
 	</span>
 {/snippet}
 
+{#snippet appName(a: AppRow)}
+	<div class="flex min-w-0 items-center gap-1.5" style="padding-left: {a.depth * 1.25}rem">
+		{#if a.depth}<span class="text-muted-foreground">↳</span>{/if}
+		<span class="truncate font-medium" title="{a.namespace}/{a.name}">{a.name}</span>
+		{#if a.children.length}
+			<Badge variant="secondary" class="h-4 px-1 text-[10px]" title="App of apps: manages {a.children.length}">
+				{a.children.length} apps
+			</Badge>
+		{/if}
+	</div>
+{/snippet}
+
+{#snippet appSync(a: AppRow)}
+	<span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+		<span class="size-2 shrink-0 rounded-full {syncDot[a.sync] ?? 'bg-muted-foreground/50'}"></span>
+		{a.sync}
+		{#if a.outOfSync}<span class="text-muted-foreground text-xs">({a.outOfSync})</span>{/if}
+		{#if a.autoSync}<span class="text-muted-foreground text-[10px] uppercase" title="Auto-sync{a.prune ? ', prune' : ''}{a.selfHeal ? ', self-heal' : ''}">auto</span>{/if}
+	</span>
+{/snippet}
+
+{#snippet appHealth(a: AppRow)}
+	<span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+		<span class="size-2 shrink-0 rounded-full {appHealthDot[a.health] ?? 'bg-muted-foreground/50'}"></span>
+		{a.health}
+	</span>
+{/snippet}
+
+{#snippet appOperation(a: AppRow)}
+	{#if a.pending}
+		<span class="inline-flex items-center gap-1 whitespace-nowrap text-sky-600 dark:text-sky-400">
+			<LoaderCircle class="size-3 animate-spin" />{a.operation && a.operation.phase !== 'Succeeded' ? a.operation.phase : 'Requested'}
+		</span>
+	{:else if a.operation}
+		<span class="whitespace-nowrap {phaseTone[a.operation.phase] ?? ''}" title={a.operation.message ?? ''}>
+			{a.operation.phase}
+			<span class="text-muted-foreground">{age(a.operation.finished ?? a.operation.started, now)}</span>
+		</span>
+	{:else}<span class="text-muted-foreground">-</span>{/if}
+{/snippet}
+
 {#snippet nodeCpu(n: NodeSummary)}
 	<UsageBar used={usage?.get(n.name)?.cpuMillis} total={n.cpuMillis} format={cpu} />
 {/snippet}
@@ -744,7 +987,32 @@
 	<UsageBar used={usage?.get(n.name)?.memoryBytes} total={n.memoryBytes} format={bytes} />
 {/snippet}
 
-<main class="flex h-screen flex-col">
+<main class="relative flex h-screen flex-col">
+	{#if forwardFor}
+		<PortForwardDialog
+			bind:this={forwardDialog}
+			{context}
+			target={forwardFor.target}
+			ports={forwardFor.ports}
+			onStarted={() => {
+				forwardFor = null;
+				forwardList = { selectLast: true };
+			}}
+			onClose={() => (forwardFor = null)}
+		/>
+	{/if}
+	{#if forwardList}
+		<PortForwardList bind:this={forwardListView} selectLast={forwardList.selectLast} onClose={() => (forwardList = null)} />
+	{/if}
+	{#if syncTarget}
+		<ArgoSync
+			bind:this={syncDialog}
+			app={syncTarget}
+			below={descendants(syncTarget, lists.apps.items)}
+			onSync={(options) => syncTarget && startSync(syncTarget, options)}
+			onClose={() => (syncTarget = null)}
+		/>
+	{/if}
 	<header class="flex items-center gap-2 border-b px-2 py-2 sm:gap-3 sm:px-4 sm:py-3">
 		<Button variant="ghost" size="icon" href="/k8s" aria-label="Back to clusters">
 			<ArrowLeft />
@@ -786,6 +1054,16 @@
 			{/if}
 		</div>
 
+		{#if forwards.items.length}
+			<Button
+				variant="outline"
+				onclick={() => (forwardList = { selectLast: false })}
+				title="Port forwards (F)"
+				data-forwards-button
+			>
+				<ArrowLeftRight />{forwards.items.length}
+			</Button>
+		{/if}
 		<Button
 			variant="outline"
 			size="icon"
@@ -815,15 +1093,21 @@
 			class="flex min-h-0 flex-1 flex-row gap-0"
 		>
 			<!-- Sidebar: kinds in groups; icons only on narrow windows. -->
-			<nav class="flex w-12 shrink-0 flex-col overflow-y-auto border-r px-1.5 py-2 md:w-52 md:px-2" aria-label="Resources">
+			<nav
+				class="group/nav flex w-12 shrink-0 flex-col overflow-y-auto border-r px-1.5 py-2 md:w-52 md:px-2 {zone === 'nav' ? 'bg-muted/40' : ''}"
+				aria-label="Resources"
+				data-zone={zone === 'nav' ? 'active' : undefined}
+				onpointerdown={() => (zone = 'nav')}
+			>
 				<Tabs.List class="h-auto w-full flex-col items-stretch gap-0 bg-transparent p-0">
-					{#each GROUPS as group (group.label)}
+					{#each GROUPS.filter((g) => !g.kinds.includes('apps') || argoShown) as group (group.label)}
 						<div class="text-muted-foreground mt-2 mb-0.5 hidden px-2 text-[11px] font-medium tracking-wide uppercase first:mt-0 md:block">
 							{group.label}
 						</div>
 						<div class="bg-border mx-1 my-1.5 h-px first:hidden md:hidden"></div>
 						{#each group.kinds as kind (kind)}
-							{@render sideItem(kind, KINDS.find((k) => k.kind === kind)!.label, String(KINDS.findIndex((k) => k.kind === kind) + 1))}
+							{@const index = KINDS.findIndex((k) => k.kind === kind)}
+							{@render sideItem(kind, KINDS[index].label, index < 9 ? String(index + 1) : '')}
 						{/each}
 					{/each}
 					{#if view.custom}
@@ -848,8 +1132,11 @@
 			</div>
 			<div class="flex min-h-0 flex-1" bind:clientWidth={bodyWidth}>
 			<div
-				class="relative min-h-0 min-w-0 flex-1 px-2 sm:px-4 {detailsOpen ? 'overflow-hidden pb-2' : 'overflow-auto'} {panelAlone ? 'hidden' : ''}"
+				class="relative min-h-0 min-w-0 flex-1 px-2 sm:px-4 {detailsOpen ? 'overflow-hidden pb-2' : 'overflow-auto'} {panelAlone ? 'hidden' : ''} {zone === 'nav' ? '[&_tr[data-selected]]:shadow-none!' : ''}"
 				bind:this={scroller}
+				role="region"
+				aria-label="List"
+				onpointerdown={() => (zone = 'list')}
 			>
 				{#if commandOpen}
 					<CommandBar
@@ -857,6 +1144,7 @@
 						namespaces={lists.namespaces.items.map((n) => n.name).sort()}
 						{discovering}
 						onRun={runCommand}
+						onNamespace={filterNamespace}
 						onClose={() => (commandOpen = false)}
 					/>
 				{/if}
@@ -874,7 +1162,7 @@
 					<ResourceTable list={lists.deployments} rows={rows.deployments} columns={columns.deployments} key={itemKey} bind:cursor={view.cursors.deployments} />
 				</Tabs.Content>
 				<Tabs.Content value="pods" data-tab="pods">
-					<PodTable {context} list={lists.pods} rows={rows.pods} {now} {showNamespace} bind:cursor={view.cursors.pods} />
+					<PodTable {context} list={lists.pods} rows={rows.pods} {now} {showNamespace} usage={podUsageMap} bind:cursor={view.cursors.pods} />
 				</Tabs.Content>
 				<Tabs.Content value="services" data-tab="services">
 					<ResourceTable list={lists.services} rows={rows.services} columns={columns.services} key={itemKey} bind:cursor={view.cursors.services} />
@@ -913,6 +1201,40 @@
 							key={itemKey}
 							bind:cursor={view.cursors.nodes}
 							onActivate={openNode}
+						/>
+					{/if}
+				</Tabs.Content>
+				<Tabs.Content value="apps" data-tab="apps">
+					{#if syncRun}
+						<div class="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border px-2 py-1 text-xs" data-argo-progress>
+							{#if !syncRun.done}<LoaderCircle class="size-3.5 animate-spin" />{/if}
+							<span class="font-medium">{syncRun.options.dryRun ? 'Dry run' : 'Sync'} {syncRun.root}</span>
+							{#each syncRun.steps as step (step.app)}
+								<span class={step.state === 'failed' || (step.state === 'finished' && step.phase !== 'Succeeded') ? 'text-destructive' : 'text-muted-foreground'}>
+									{stepName(step)}:
+									{#if step.state === 'requested'}requested
+									{:else if step.state === 'waiting'}waiting to finish…
+									{:else if step.state === 'finished'}{step.phase}{step.phase !== 'Succeeded' && step.message ? ` (${step.message})` : ''}
+									{:else}{step.error}{/if}
+								</span>
+							{/each}
+							{#if syncRun.error}<span class="text-destructive">{syncRun.error}</span>{/if}
+							{#if syncRun.done && !syncRun.error}<span class="text-muted-foreground">· Argo CD runs the rest; the list shows progress</span>{/if}
+							<button class="text-muted-foreground hover:text-foreground ml-auto" onclick={() => (syncRun = null)} aria-label="Dismiss">
+								<X class="size-3.5" />
+							</button>
+						</div>
+					{/if}
+					{#if argoMissing}
+						<p class="text-muted-foreground py-8 text-center text-sm">Argo CD is not installed in this cluster (no applications.argoproj.io).</p>
+					{:else}
+						<ResourceTable
+							list={lists.apps}
+							rows={rows.apps}
+							columns={columns.apps}
+							key={appKey}
+							bind:cursor={view.cursors.apps}
+							onActivate={(a) => (syncTarget = a)}
 						/>
 					{/if}
 				</Tabs.Content>
@@ -956,12 +1278,29 @@
 			{#if !detailsOpen}<span class="hidden sm:inline"><Kbd>j</Kbd> <Kbd>k</Kbd> move</span>{/if}
 			<span><Kbd>:</Kbd> resources</span>
 			<span class="hidden md:inline"><Kbd>1</Kbd>–<Kbd>9</Kbd> <Kbd>[</Kbd> <Kbd>]</Kbd> tabs</span>
+			<span><Kbd>Tab</Kbd> {zone === 'nav' ? 'to list' : 'to sidebar'}</span>
 			{#if view.tab === 'namespaces'}
 				<span><Kbd>Space</Kbd> tick</span>
 				<span><Kbd>Enter</Kbd> open</span>
 			{/if}
 			<span><Kbd>d</Kbd> details</span>
 			<span><Kbd>y</Kbd> YAML</span>
+			{#if view.tab === 'ingresses'}
+				<span><Kbd>o</Kbd> open in browser</span>
+			{/if}
+			{#if view.tab === 'pods' || view.tab === 'services'}
+				<span><Kbd>f</Kbd> port forward</span>
+			{/if}
+			{#if forwards.items.length}
+				<span><Kbd>F</Kbd> forwards ({forwards.items.length})</span>
+			{/if}
+			{#if actionError}
+				<span class="text-destructive">{actionError}</span>
+			{/if}
+			{#if view.tab === 'apps'}
+				<span><Kbd>s</Kbd> sync</span>
+				<span><Kbd>Enter</Kbd> details</span>
+			{/if}
 			{#if view.tab === 'pods'}
 				<span><Kbd>l</Kbd> logs</span>
 				<span><Kbd>s</Kbd> shell</span>

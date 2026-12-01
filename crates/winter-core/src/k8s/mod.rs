@@ -3,7 +3,10 @@
 //! Lists are fetched page by page and handed to a callback as each page arrives, so a GUI can
 //! show the first rows without waiting for the whole list.
 
+mod argo;
 mod discovery;
+mod forward;
+mod metrics;
 mod nodes;
 mod object;
 mod resources;
@@ -23,12 +26,15 @@ use kube::{Api, Client, Config};
 use serde::Serialize;
 use tokio::sync::{Mutex, OnceCell};
 
+pub use argo::{AppRef, AppSummary, Application, Operation, SyncOptions, SyncStep};
 pub use discovery::ResourceKind;
+pub use forward::{ForwardKind, ForwardTarget, PortForward};
 pub use k8s_openapi::api::apps::v1::Deployment;
 pub use k8s_openapi::api::core::v1::{
     ConfigMap, Namespace, Node, PersistentVolumeClaim, Pod, Secret, Service,
 };
 pub use k8s_openapi::api::networking::v1::Ingress;
+pub use metrics::{NodeStats, PodStats, PodUsage};
 pub use nodes::{NodeAddress, NodeCondition, NodeDetail, NodeSummary, NodeTaint, NodeUsage};
 pub use object::{ObjectEvent, ObjectView};
 pub use resources::{
@@ -51,7 +57,7 @@ impl<K: Object + kube::Resource<Scope = k8s_openapi::NamespaceResourceScope>> Na
 use crate::{Error, Result};
 
 /// Items requested per API call. Small enough for the first page to arrive quickly.
-pub const PAGE_SIZE: u32 = 100;
+pub const PAGE_SIZE: u32 = 50;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);

@@ -438,3 +438,115 @@ async fn reads_nodes() {
     );
     println!("{} pods on {first}", pods.len());
 }
+
+/// Read-only: lists Argo CD Applications, if the cluster has Argo CD.
+#[tokio::test]
+#[ignore = "needs a reachable cluster"]
+async fn lists_argo_apps() {
+    use winter_core::k8s::{AppSummary, Application};
+    let context = context();
+    let clusters = Clusters::new();
+    let mut apps = Vec::new();
+    match clusters
+        .list::<Application, AppSummary>(&context, None, None, |p| {
+            apps.extend(p);
+            ControlFlow::Continue(())
+        })
+        .await
+    {
+        Ok(_) => {
+            for a in &apps {
+                println!(
+                    "{}/{} {} {} rev={:?} children={} op={:?}",
+                    a.namespace,
+                    a.name,
+                    a.sync,
+                    a.health,
+                    a.revision,
+                    a.children.len(),
+                    a.operation
+                );
+                assert!(!a.name.is_empty());
+            }
+        }
+        Err(e) => println!("no Argo CD here: {e}"),
+    }
+}
+
+/// Read-only: pod and node usage, then a port forward to `WINTER_TEST_SERVICE`
+/// (`namespace/name:port`, an HTTP service) fetched through localhost.
+#[tokio::test]
+#[ignore = "needs a reachable cluster"]
+async fn usage_and_port_forward() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use winter_core::k8s::{ForwardKind, ForwardTarget};
+    let context = context();
+    let clusters = Clusters::new();
+    let pods = clusters.pod_usage(&context, None).await.unwrap();
+    println!("pods with usage: {:?}", pods.as_ref().map(|p| p.len()));
+    let mut nodes = Vec::new();
+    clusters
+        .list_cluster::<Node, NodeSummary>(&context, None, |p| {
+            nodes.extend(p);
+            ControlFlow::Continue(())
+        })
+        .await
+        .unwrap();
+    let stats = clusters.node_stats(&context, &nodes[0].name).await.unwrap();
+    if let Some(s) = &stats {
+        println!(
+            "node {}: cpu {:?}m mem {:?} fs {:?}/{:?} rx {:?} procs {:?} pods {}",
+            nodes[0].name,
+            s.cpu_millis,
+            s.memory_working_set,
+            s.fs_used,
+            s.fs_capacity,
+            s.network_rx,
+            s.processes,
+            s.pods.len()
+        );
+    }
+
+    let Ok(spec) = std::env::var("WINTER_TEST_SERVICE") else {
+        return;
+    };
+    let (ns, rest) = spec.split_once('/').unwrap();
+    let (name, port) = rest.split_once(':').unwrap();
+    let target = ForwardTarget {
+        namespace: ns.into(),
+        kind: ForwardKind::Service,
+        name: name.into(),
+        port: port.parse().unwrap(),
+    };
+    let forward = clusters
+        .start_port_forward(&context, target, None)
+        .await
+        .unwrap();
+    println!("forwarding localhost:{}", forward.local_port);
+    assert_eq!(clusters.port_forwards().len(), 1);
+    for _ in 0..2 {
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", forward.local_port))
+            .await
+            .unwrap();
+        socket
+            .write_all(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), socket.read_to_end(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&reply);
+        println!("{}", text.lines().next().unwrap_or(""));
+        assert!(text.starts_with("HTTP/"));
+    }
+    clusters.stop_stream(forward.id);
+    assert!(clusters.port_forwards().is_empty());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", forward.local_port))
+            .await
+            .is_err()
+    );
+}

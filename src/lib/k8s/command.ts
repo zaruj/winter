@@ -23,7 +23,19 @@ export const BUILTIN: { tab: Exclude<Kind, 'custom'>; kind: ResourceKind }[] = [
 	{ tab: 'pvcs', kind: core('PersistentVolumeClaim', 'persistentvolumeclaims', ['pvc']) },
 	{ tab: 'configmaps', kind: core('ConfigMap', 'configmaps', ['cm']) },
 	{ tab: 'secrets', kind: core('Secret', 'secrets', []) },
-	{ tab: 'nodes', kind: core('Node', 'nodes', ['no'], false) }
+	{ tab: 'nodes', kind: core('Node', 'nodes', ['no'], false) },
+	{
+		tab: 'apps',
+		kind: {
+			group: 'argoproj.io',
+			version: 'v1alpha1',
+			kind: 'Application',
+			plural: 'applications',
+			singular: 'application',
+			shortNames: ['app', 'apps'],
+			namespaced: true
+		}
+	}
 ];
 
 const id = (k: ResourceKind) => `${k.plural}.${k.group}`;

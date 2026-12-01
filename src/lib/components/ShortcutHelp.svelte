@@ -36,9 +36,10 @@
 		{
 			title: 'Cluster',
 			keys: [
-				[[':'], 'Any resource (e.g. :sts, :no, :po argocd)'],
+				[[':'], 'Any resource (e.g. :sts, :po argocd), or a namespace to filter by (e.g. :argocd)'],
 				[['j', 'k'], 'Move down / up'],
 				[['g', 'G'], 'Top / bottom'],
+				[['Tab'], 'Switch j / k between the sidebar and the list (Enter or Esc: back to the list)'],
 				[['1–9'], 'Namespaces … Secrets, Nodes (numbers in the sidebar)'],
 				[['[', ']'], 'Previous / next in the sidebar'],
 				[['Space'], 'Tick namespace'],
@@ -51,9 +52,22 @@
 				[['l'], 'Pod logs (opens below)'],
 				[['L'], 'Show and focus / hide logs and shells'],
 				[['⌘', 'J'], 'Switch between the list and the dock'],
-				[['s'], 'Shell in pod (opens below)'],
+				[['s'], 'Shell in pod (opens below); sync an Argo CD app (:apps)'],
+				[['f'], 'Port forward the selected pod or service to localhost'],
+				[['F'], 'Running port forwards (o open in browser, x stop)'],
+				[['o'], 'Open the selected ingress in the browser'],
 				[['/'], 'Filter'],
 				[['r'], 'Refresh']
+			]
+		},
+		{
+			title: 'Argo CD sync (s on an app)',
+			keys: [
+				[['p'], 'Prune: delete what is no longer in Git'],
+				[['d'], 'Dry run'],
+				[['c'], 'App of apps: then sync the apps it manages'],
+				[['Enter'], 'Sync'],
+				[['Esc'], 'Cancel']
 			]
 		},
 		{
@@ -93,8 +107,11 @@
 				[['type'], 'Search profiles, then Enter'],
 				[[':'], 'Service or region (e.g. :eks, :alb us-east-1, :ap-southeast-1)'],
 				[['1–9'], 'Services in sidebar order (Route 53 and Cost via : or [ ])'],
+				[['Tab'], 'Switch j / k between the sidebar and the list'],
 				[['d'], 'Details of the selected resource, beside the list (Enter opens too)'],
 				[['J', 'K'], 'Scroll the details (Esc closes)'],
+				[['Enter'], 'Route 53: a zone\'s records'],
+				[['f'], 'Route 53 record: flow graph to its load balancers and targets (h j k l move, r again)'],
 				[['[', ']'], 'Previous / next service'],
 				[['j', 'k'], 'Move'],
 				[['/'], 'Filter'],

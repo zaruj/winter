@@ -3,11 +3,14 @@
 	import { afterNavigate } from '$app/navigation';
 	import favicon from '#lib/assets/favicon.svg';
 	import ShortcutHelp from '#lib/components/ShortcutHelp.svelte';
+	import { initTheme } from '#lib/theme.svelte.js';
 	import { back, dispatchKey, inTerminal, isTyping, plain, trackNavigation } from '#lib/keys.svelte.js';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
 	let help = $state(false);
+
+	initTheme();
 
 	afterNavigate((nav) => trackNavigation(nav.type, 'delta' in nav ? nav.delta : undefined));
 

@@ -2,13 +2,14 @@
 	import Kbd from '#lib/components/Kbd.svelte';
 	import { moveCursor } from '#lib/keys.svelte.js';
 	import type { ResourceKind } from './api.js';
-	import { builtinTab, parse, suggestKinds, suggestNamespaces } from './command.js';
+	import { builtinTab, namesOf, parse, suggestKinds, suggestNamespaces } from './command.js';
 
 	let {
 		kinds,
 		namespaces,
 		discovering,
 		onRun,
+		onNamespace,
 		onClose
 	}: {
 		kinds: ResourceKind[];
@@ -16,6 +17,8 @@
 		/** True while the cluster's kinds are still being discovered. */
 		discovering: boolean;
 		onRun: (kind: ResourceKind, namespace: string | null) => void;
+		/** Filters by a namespace, staying on the current tab. */
+		onNamespace: (namespace: string) => void;
 		onClose: () => void;
 	} = $props();
 
@@ -28,7 +31,19 @@
 	const nsMatches = $derived(
 		parsed.onNamespace ? suggestNamespaces(parsed.namespace ?? '', namespaces) : []
 	);
-	const count = $derived(parsed.onNamespace ? nsMatches.length : kindMatches.length);
+	/** While typing the first word: kinds, and namespaces to filter by (`:argocd`). */
+	type Item = { kind: ResourceKind } | { ns: string };
+	const items = $derived.by((): Item[] => {
+		if (parsed.onNamespace || !parsed.resource) return kindMatches.map((kind) => ({ kind }));
+		const ns = suggestNamespaces(parsed.resource, namespaces, 6)
+			.filter((n) => n !== 'all')
+			.map((n) => ({ ns: n }));
+		// A namespace typed in full wins over kinds that only partly match.
+		const exactKind = kindMatches.some((k) => namesOf(k).includes(parsed.resource));
+		if (!exactKind && ns[0]?.ns === parsed.resource) return [ns[0], ...kindMatches.map((kind) => ({ kind })), ...ns.slice(1)];
+		return [...kindMatches.map((kind) => ({ kind })), ...ns];
+	});
+	const count = $derived(parsed.onNamespace ? nsMatches.length : items.length);
 
 	$effect(() => field.focus());
 
@@ -44,16 +59,23 @@
 			const ns = nsMatches[cursor];
 			if (ns) input = `${parsed.resource} ${ns}`;
 		} else {
-			const kind = kindMatches[cursor];
-			if (kind) input = `${kind.shortNames[0] ?? kind.plural} `;
+			const item = items[cursor];
+			if (item && 'kind' in item) input = `${item.kind.shortNames[0] ?? item.kind.plural} `;
+			else if (item) input = item.ns;
 		}
 	}
 
 	function run() {
-		// The resource word picks the best kind (or the highlighted one when choosing a kind).
-		const kind = parsed.onNamespace ? suggestKinds(parsed.resource, kinds)[0] : kindMatches[cursor];
+		if (!parsed.onNamespace) {
+			const item = items[cursor];
+			if (item && 'ns' in item) onNamespace(item.ns);
+			else if (item) onRun(item.kind, null);
+			return;
+		}
+		// The resource word picks the best kind; the highlighted namespace goes with it.
+		const kind = suggestKinds(parsed.resource, kinds)[0];
 		if (!kind) return;
-		const ns = parsed.onNamespace ? (nsMatches[cursor] ?? parsed.namespace) : null;
+		const ns = nsMatches[cursor] ?? parsed.namespace;
 		onRun(kind, ns);
 	}
 
@@ -79,7 +101,7 @@
 			bind:value={input}
 			{onkeydown}
 			onblur={onClose}
-			placeholder="pods, svc, deploy argocd, crd, …"
+			placeholder="pods, svc, deploy argocd, a namespace, …"
 			aria-label="Resource"
 			spellcheck="false"
 			autocomplete="off"
@@ -106,7 +128,7 @@
 				</li>
 			{/each}
 		{:else}
-			{#each kindMatches as k, i (label(k))}
+			{#each items as item, i ('ns' in item ? `ns:${item.ns}` : label(item.kind))}
 				<li
 					class="flex cursor-pointer items-center gap-3 rounded-md px-2 py-1.5 data-selected:bg-muted"
 					role="option"
@@ -117,18 +139,24 @@
 					onclick={() => ((cursor = i), run())}
 					onkeydown={onkeydown}
 				>
-					<span class="font-medium">{k.kind}</span>
-					<span class="text-muted-foreground font-mono text-xs">{label(k)}</span>
-					{#if k.shortNames.length}
-						<span class="text-muted-foreground font-mono text-xs">{k.shortNames.join(', ')}</span>
+					{#if 'ns' in item}
+						<span class="font-mono">{item.ns}</span>
+						<span class="text-muted-foreground ml-auto text-xs">filter by namespace</span>
+					{:else}
+						{@const k = item.kind}
+						<span class="font-medium">{k.kind}</span>
+						<span class="text-muted-foreground font-mono text-xs">{label(k)}</span>
+						{#if k.shortNames.length}
+							<span class="text-muted-foreground font-mono text-xs">{k.shortNames.join(', ')}</span>
+						{/if}
+						<span class="text-muted-foreground ml-auto text-xs">
+							{builtinTab(k) ? 'tab' : k.namespaced ? 'namespaced' : 'cluster'}
+						</span>
 					{/if}
-					<span class="text-muted-foreground ml-auto text-xs">
-						{builtinTab(k) ? 'tab' : k.namespaced ? 'namespaced' : 'cluster'}
-					</span>
 				</li>
 			{:else}
 				{#if parsed.resource}
-					<li class="text-muted-foreground px-2 py-1.5">No resource kind matches “{parsed.resource}”.</li>
+					<li class="text-muted-foreground px-2 py-1.5">No resource kind or namespace matches “{parsed.resource}”.</li>
 				{/if}
 			{/each}
 		{/if}

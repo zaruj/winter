@@ -10,7 +10,11 @@ Desktop app: Rust core + Tauri v2 GUI (SvelteKit, Tailwind CSS, shadcn-svelte).
   counts only; never values) and nodes. Lists load in pages and show rows as they arrive, then
   stay live: pods and everything else update as the cluster changes (a watch, as in
   `kubectl get -w`), with no refresh needed. Open a node for its conditions, capacity, taints,
-  labels and pods (on one screen, no scrolling), plus CPU and memory use when the cluster runs metrics-server. Follow pods'
+  labels and pods (on one screen, no scrolling), with live usage cards (CPU, memory, pods, disk,
+  network rate, processes, from the kubelet every 5 s) and its busiest pods. The Pods list shows
+  each pod's CPU and memory when the cluster runs metrics-server. Port forward pods and services
+  to localhost (`f`; a service picks a ready pod for each connection), and open ingresses in the
+  browser (`o`). Follow pods'
   logs and open shells in them (`kubectl exec -it`, bash if present, else sh) in tabs docked
   below the list. Press `:` to open
   any other kind the cluster serves (nodes, statefulsets, jobs, CRDs, ...) by name or short
@@ -27,13 +31,24 @@ Desktop app: Rust core + Tauri v2 GUI (SvelteKit, Tailwind CSS, shadcn-svelte).
   MSK bootstrap brokers, RDS and EKS settings, S3 versioning, encryption and public access. **Cost overview** shows this month
   against last, the month-end forecast, daily spend and the top services; it calls Cost
   Explorer (about USD 0.03 a load, billed by AWS), so it loads only when opened. Profiles
-  opened recently come first. Read-only.
+  opened recently come first. On Route 53, `Enter` lists a zone's records and `f` draws where a
+  record leads: alias or CNAME → load balancer → listeners and rules → target groups →
+  instances, IPs or Lambda functions, following an NLB into the ALB behind it and plain
+  addresses to the instance or interface that owns them (in the page's region). Read-only.
 - **GitHub Actions**: sign in with a token (from the GitHub CLI, `GH_TOKEN`, or one you paste,
   kept in the macOS Keychain), pick a repository, then follow its workflow runs, each run's
   jobs and steps, and job logs. Runs in progress update by themselves. Read-only.
 - State (recent AWS profiles and GitHub repositories) is kept in `~/.config/winter/state.json`;
   no secrets go there.
-- SSH, Azure, Google Cloud, Cloudflare, Akamai, GitLab, Jenkins, Argo CD: not built yet.
+- **Argo CD** (in a cluster that runs it): the GitOps group in the sidebar, or `:apps`, lists
+  every Application with sync, health, last sync and revision, live; an app of apps shows its
+  apps nested under it. `s` syncs the selected app after a confirm (prune, dry run), and for an
+  app of apps can then sync every app it manages, level by level, once the parent finishes. It
+  sets the Application's `operation` (as `kubectl`-based syncs do), so only permission to patch
+  Applications is needed, not an Argo CD login. The sync shows as initiated by `winter`.
+- SSH, Azure, Google Cloud, Cloudflare, Akamai, GitLab, Jenkins: not built yet.
+
+Dark by default; the sun button on the home page switches to light (remembered).
 
 ## Keyboard
 
@@ -44,11 +59,11 @@ Press `?` in the app for this list.
 | Everywhere | `Esc` back (outside the terminal), `⌘[` back, `?` help |
 | Home | `k` Kubernetes, `t` Terminal, `a` AWS, `g` GitHub, `/` search, arrows + `Enter` |
 | Clusters | type to search, `↑` `↓` or `Ctrl+K` `Ctrl+J` move, `Enter` open, `Esc` clear search |
-| Cluster | `:` any resource (`:sts`, `:crd`, `:po argocd`, `:svc all`), `j` `k` move, `g` `G` top/bottom, `1`–`9` tabs (`9` Nodes), `[` `]` previous/next in the sidebar, `Space` tick namespace, `Enter` open namespace or node details, `d` details / `y` YAML of the selected item beside the list (`J` `K` scroll, `x` Secret values, `Esc` close), `0` all namespaces, `l` pod logs (docked below), `L` show and focus / hide logs and shells, `⌘J` switch between list and dock, `s` pod shell (docked below), `/` filter, `r` refresh |
+| Cluster | `:` any resource (`:sts`, `:crd`, `:po argocd`, `:svc all`) or a namespace to filter by without leaving the tab (`:argocd`, `:ns argocd`), `j` `k` move, `g` `G` top/bottom, `Tab` switch `j` `k` between the sidebar and the list, `1`–`9` tabs (`9` Nodes), `[` `]` previous/next in the sidebar, `Space` tick namespace, `Enter` open namespace or node details, `d` details / `y` YAML of the selected item beside the list (`J` `K` scroll, `x` Secret values, `Esc` close), `0` all namespaces, `l` pod logs (docked below), `L` show and focus / hide logs and shells, `⌘J` switch between list and dock, `f` port forward a pod or service to localhost, `F` running forwards (`o` open, `x` stop), `o` open an ingress in the browser, `s` pod shell (docked below) or Argo CD sync (`p` prune, `d` dry run, `c` its apps too, `Enter`), `/` filter, `r` refresh |
 | Node details | `j` `k` move in the node's pods (paged to fit), `l` or `Enter` logs, `s` shell, `r` refresh, `Esc` back to the nodes |
 | Shell (docked) | keys go to the shell, `⌘J` back to the list, `⌘W` or `exit` closes the tab |
 | Logs (focused) | `j` `k` scroll, `u` `d` page, `g` `G` top/bottom, `[` `]` switch log, `x` or `⌘W` close, `s` shell, `Esc` back to the list |
-| AWS | type to search profiles, `Enter` open, `:` service or region (`:eks`, `:alb us-east-1`), `d` or `Enter` details beside the list (`J` `K` scroll), `1`–`9` services, `[` `]` switch, `j` `k` move, `/` filter, `r` refresh (on Cost overview only the cost) |
+| AWS | type to search profiles, `Enter` open, `:` service or region (`:eks`, `:alb us-east-1`), `d` or `Enter` details beside the list (`J` `K` scroll), on Route 53 `Enter` a zone's records and `f` a record's flow graph (`h` `j` `k` `l` move, `r` trace again, `Esc` back), `1`–`9` services, `[` `]` switch, `j` `k` move, `Tab` switch `j` `k` between the sidebar and the list, `/` filter, `r` refresh (on Cost overview only the cost) |
 | GitHub | type to search repositories (or `owner/name`), `Enter` open, `[` `]` workflows, `Enter` run's jobs and steps, `Enter` on a job its log, `o` open on GitHub, `j` `k` move, `/` filter, `r` refresh |
 | Terminal | `⌘T` new tab, `⌘W` close tab, `⌘1`–`⌘9` switch, `⌘[` leave (`Esc` goes to the shell) |
 

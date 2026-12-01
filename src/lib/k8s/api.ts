@@ -48,6 +48,8 @@ export interface PodSummary {
 	created: string | null;
 	containerNames: string[];
 	defaultContainer: string | null;
+	/** TCP ports the containers declare. */
+	ports: number[];
 }
 
 export interface ServiceSummary {
@@ -374,4 +376,164 @@ export function getObject(
 	reveal = false
 ): Promise<ObjectView> {
 	return invoke('k8s_object', { context, kind, namespace, name, reveal });
+}
+
+// --- Argo CD -------------------------------------------------------------------------------
+
+export interface AppRef {
+	namespace: string;
+	name: string;
+}
+
+/** The last (or current) operation of an Argo CD Application. */
+export interface ArgoOperation {
+	/** `Running`, `Terminating`, `Succeeded`, `Failed` or `Error`. */
+	phase: string;
+	message: string | null;
+	started: string | null;
+	finished: string | null;
+	initiatedBy: string | null;
+	automated: boolean;
+}
+
+export interface AppSummary {
+	namespace: string;
+	name: string;
+	project: string;
+	/** `Synced`, `OutOfSync` or `Unknown`. */
+	sync: string;
+	/** `Healthy`, `Progressing`, `Degraded`, `Suspended`, `Missing` or `Unknown`. */
+	health: string;
+	revision: string | null;
+	repo: string | null;
+	path: string | null;
+	targetRevision: string | null;
+	sources: number;
+	destination: string;
+	destinationNamespace: string | null;
+	autoSync: boolean;
+	prune: boolean;
+	selfHeal: boolean;
+	operation: ArgoOperation | null;
+	/** A sync was asked for and has not finished. */
+	pending: boolean;
+	resources: number;
+	outOfSync: number;
+	/** Applications this one manages (app of apps). */
+	children: AppRef[];
+	created: string | null;
+}
+
+export interface SyncOptions {
+	prune: boolean;
+	dryRun: boolean;
+	/** Also sync the apps it manages, after it has finished. */
+	children: boolean;
+}
+
+export type SyncStep =
+	| { state: 'requested'; app: string }
+	| { state: 'waiting'; app: string }
+	| { state: 'finished'; app: string; phase: string; message: string | null }
+	| { state: 'failed'; app: string; error: string };
+
+/** Every Argo CD Application in the cluster (all namespaces), then their changes. */
+export function streamArgoApps(context: string, sink: Sink<AppSummary>) {
+	return stream('k8s_argo_apps', { context, namespace: null, fields: null }, sink);
+}
+
+/** Asks Argo CD to sync an app; resolves when every sync was requested (parents finished). */
+export function syncArgoApp(
+	context: string,
+	app: AppRef,
+	options: SyncOptions,
+	onStep: (step: SyncStep) => void
+): Promise<void> {
+	return invoke('k8s_argo_sync', { context, ...app, options, onStep: new Channel<SyncStep>(onStep) });
+}
+
+// --- usage ---------------------------------------------------------------------------------
+
+/** A pod's CPU and memory now (all containers), from metrics-server. */
+export interface PodUsage {
+	namespace: string;
+	name: string;
+	cpuMillis: number;
+	memoryBytes: number;
+}
+
+/** Null when the cluster has no metrics-server. `namespace: null` for all namespaces. */
+export function podUsage(context: string, namespace: string | null): Promise<PodUsage[] | null> {
+	return invoke('k8s_pod_usage', { context, namespace });
+}
+
+export interface PodStats {
+	namespace: string;
+	name: string;
+	cpuMillis: number | null;
+	memoryWorkingSet: number | null;
+}
+
+/** A node's usage from its kubelet. Network counters are totals; two readings give a rate. */
+export interface NodeStats {
+	time: string | null;
+	cpuMillis: number | null;
+	memoryWorkingSet: number | null;
+	memoryAvailable: number | null;
+	fsUsed: number | null;
+	fsCapacity: number | null;
+	imageFsUsed: number | null;
+	imageFsCapacity: number | null;
+	networkRx: number | null;
+	networkTx: number | null;
+	processes: number | null;
+	maxProcesses: number | null;
+	swapUsed: number | null;
+	/** Percent of the last 10 s that some task waited (Linux PSI). */
+	cpuPressure: number | null;
+	memoryPressure: number | null;
+	ioPressure: number | null;
+	pods: PodStats[];
+}
+
+/** Null when the kubelet's stats cannot be read (e.g. no `nodes/proxy` permission). */
+export function nodeStats(context: string, name: string): Promise<NodeStats | null> {
+	return invoke('k8s_node_stats', { context, name });
+}
+
+// --- port forwarding -----------------------------------------------------------------------
+
+export interface ForwardTarget {
+	namespace: string;
+	kind: 'pod' | 'service';
+	name: string;
+	port: number;
+}
+
+export interface PortForward {
+	/** Stop it with `stopStream`. */
+	id: number;
+	context: string;
+	target: ForwardTarget;
+	localPort: number;
+	/** Unix seconds. */
+	started: number;
+}
+
+/** Without `localPort`, uses the target's port when free and not privileged, else any. */
+export function startPortForward(
+	context: string,
+	target: ForwardTarget,
+	localPort: number | null
+): Promise<PortForward> {
+	return invoke('k8s_port_forward', { context, target, localPort });
+}
+
+export function listPortForwards(): Promise<PortForward[]> {
+	return invoke('k8s_port_forwards');
+}
+
+/** Opens an http(s) URL in the default browser. */
+export function openWebUrl(url: string): Promise<void> {
+	return invoke('open_web_url', { url });
 }

@@ -8,13 +8,24 @@
 	import { Input } from '#lib/components/ui/input/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import * as Tabs from '#lib/components/ui/tabs/index.js';
-	import { connect, listRegions, streamAws, type AwsKind, type AwsKinds, type Identity } from '#lib/aws/api.js';
-	import { specOf } from '#lib/aws/Columns.svelte';
+	import {
+		connect,
+		listRecords,
+		listRegions,
+		streamAws,
+		type AwsKind,
+		type AwsKinds,
+		type DnsRecord,
+		type HostedZone,
+		type Identity
+	} from '#lib/aws/api.js';
+	import { RECORDS, specOf } from '#lib/aws/Columns.svelte';
+	import RecordFlow from '#lib/aws/RecordFlow.svelte';
 	import CostOverview from '#lib/aws/CostOverview.svelte';
 	import { matches } from '#lib/k8s/format.js';
 	import { ResourceList } from '#lib/k8s/resource-list.svelte.js';
 	import ResourceTable from '#lib/k8s/ResourceTable.svelte';
-	import { clamp, isTyping, moveCursor, plain, scrollToSelected, useKeys } from '#lib/keys.svelte.js';
+	import { clamp, isTyping, isZoneSwitch, moveCursor, navKey, plain, scrollToSelected, useKeys, type Zone } from '#lib/keys.svelte.js';
 	import AwsCommandBar from '#lib/aws/CommandBar.svelte';
 	import AwsPanel from '#lib/aws/AwsPanel.svelte';
 	import { GROUPS, LISTS, ORDER, serviceOf, type View } from '#lib/aws/services.js';
@@ -54,10 +65,21 @@
 	/** The list and the panel share the width; too narrow for both, the panel takes it all. */
 	let bodyWidth = $state(0);
 	let cost: CostOverview | undefined = $state();
-	const detailsOpen = $derived(panelOpen && tab !== 'cost');
+	/** Route 53 zone whose records are shown instead of the zone list (Enter). */
+	let hostedZone = $state<HostedZone | null>(null);
+	const records = new ResourceList<DnsRecord>();
+	let recordCursor = $state(0);
+	/** Record whose flow graph is shown (`f`). */
+	let flowRecord = $state<DnsRecord | null>(null);
+	let flowView: RecordFlow | undefined = $state();
+	const recordRows = $derived(records.items.filter((r) => matches(query, ...RECORDS.search(r))));
+	const inRecords = $derived(tab === 'route53' && hostedZone !== null);
+	const inFlow = $derived(inRecords && flowRecord !== null);
+
+	const detailsOpen = $derived(panelOpen && tab !== 'cost' && !inFlow);
 	const panelAlone = $derived(detailsOpen && bodyWidth < 760);
 	/** A view that fills the area instead of a scrolling list. */
-	const filling = $derived(tab === 'cost');
+	const filling = $derived(tab === 'cost' || inFlow);
 	const isList = (v: View): v is AwsKind => v !== 'cost';
 
 	type Item = AwsKinds[AwsKind];
@@ -117,6 +139,7 @@
 			for (const list of Object.values(lists)) list.reset();
 			for (const kind of LISTS) cursors[kind] = 0;
 			panelOpen = false;
+			closeZone();
 			loadAll();
 		});
 	});
@@ -145,6 +168,30 @@
 			: null;
 	});
 
+	/** Shows a zone's records in place of the zone list. */
+	function openZone(z: HostedZone) {
+		const [p, r] = [profile, region];
+		hostedZone = z;
+		flowRecord = null;
+		query = '';
+		recordCursor = 0;
+		records.reset();
+		records.load(async (sink) => sink.page(await listRecords(p, r, z.id)));
+	}
+
+	function closeZone() {
+		hostedZone = null;
+		flowRecord = null;
+		query = '';
+		records.reset();
+	}
+
+	function openFlow(record: DnsRecord | undefined) {
+		if (!record) return;
+		flowRecord = record;
+		panelOpen = false;
+	}
+
 	function pickRegion(next: string) {
 		if (!next || next === region) return;
 		goto(`?${new URLSearchParams({ profile, region: next })}`, { replace: true });
@@ -169,11 +216,26 @@
 		});
 	});
 
+	$effect(() => {
+		if (records.loading) return;
+		const fixed = clamp(recordCursor, recordRows.length);
+		if (fixed !== recordCursor) recordCursor = fixed;
+	});
+
+	async function moveRecord(index: number) {
+		recordCursor = index;
+		await tick();
+		scrollToSelected(scroller?.querySelector<HTMLElement>('[data-records]') ?? undefined);
+	}
+
 	async function moveTo(kind: AwsKind, index: number) {
 		cursors[kind] = index;
 		await tick();
 		scrollToSelected(scroller?.querySelector<HTMLElement>(`[data-tab=${kind}]`) ?? undefined);
 	}
+
+	/** Whether `j` / `k` move through the sidebar or the list; `Tab` switches. */
+	let zone = $state<Zone>('list');
 
 	function stepTab(by: number) {
 		const at = ORDER.indexOf(tab);
@@ -197,9 +259,23 @@
 		} else if (isTyping(event)) {
 			return;
 		}
+		// The flow graph takes its own keys (h j k l, r, Esc) before the page's.
+		if (!inFilter && inFlow && flowView?.handleKey(event)) return true;
 		if (!inFilter && plain(event) && event.key === ':') {
 			commandOpen = true;
 			return true;
+		}
+		if (!inFilter && isZoneSwitch(event)) {
+			zone = zone === 'nav' ? 'list' : 'nav';
+			return true;
+		}
+		if (!inFilter && zone === 'nav') {
+			const nav = navKey(event);
+			if (nav === 'leave') zone = 'list';
+			else if (nav === 'first') tab = ORDER[0];
+			else if (nav === 'last') tab = ORDER[ORDER.length - 1];
+			else if (nav !== null) stepTab(nav);
+			if (nav !== null) return true;
 		}
 		if (!inFilter && detailsOpen && plain(event)) {
 			if (event.key === 'Escape') {
@@ -217,7 +293,28 @@
 		}
 		if (filling && moveCursor(event, 0, 1, true) !== null) return true;
 
-		if (isList(tab)) {
+		if (inRecords && !inFlow) {
+			const next = moveCursor(event, recordCursor, recordRows.length, !inFilter);
+			if (next !== null) {
+				moveRecord(next);
+				return true;
+			}
+			if (!inFilter && plain(event)) {
+				if (event.key === 'f' || event.key === 'Enter') {
+					openFlow(recordRows[recordCursor]);
+					return true;
+				}
+				if (event.key === 'Escape') {
+					closeZone();
+					return true;
+				}
+				if (event.key === 'r') {
+					if (hostedZone) openZone(hostedZone);
+					return true;
+				}
+			}
+		}
+		if (isList(tab) && !inRecords) {
 			const next = moveCursor(event, cursors[tab], rows[tab].length, !inFilter);
 			if (next !== null) {
 				moveTo(tab, next);
@@ -234,7 +331,10 @@
 		switch (event.key) {
 			case 'Enter':
 				if (!isList(tab)) return;
-				panelOpen = true;
+				if (tab === 'route53') {
+					const z = rows.route53[cursors.route53] as HostedZone | undefined;
+					if (z) openZone(z);
+				} else panelOpen = true;
 				return true;
 			case 'd':
 				if (!isList(tab)) return;
@@ -340,7 +440,12 @@
 			orientation="vertical"
 			class="flex min-h-0 flex-1 flex-row gap-0"
 		>
-			<nav class="flex w-12 shrink-0 flex-col overflow-y-auto border-r px-1.5 py-1.5 md:w-52 md:px-2 md:py-2" aria-label="Services">
+			<nav
+				class="group/nav flex w-12 shrink-0 flex-col overflow-y-auto border-r px-1.5 py-1.5 md:w-52 md:px-2 md:py-2 {zone === 'nav' ? 'bg-muted/40' : ''}"
+				aria-label="Services"
+				data-zone={zone === 'nav' ? 'active' : undefined}
+				onpointerdown={() => (zone = 'nav')}
+			>
 				<Tabs.List class="h-auto w-full flex-col items-stretch gap-0 bg-transparent p-0">
 					{#each GROUPS as group (group.label)}
 						<div class="text-muted-foreground mt-2 mb-0.5 hidden px-2 text-[11px] font-medium tracking-wide uppercase first:mt-0 md:block">
@@ -353,7 +458,7 @@
 								value={kind}
 								title={ORDER.indexOf(kind) < 9 ? `${info.label} (${ORDER.indexOf(kind) + 1})` : info.label}
 								data-tab-trigger={kind}
-								class="data-active:bg-muted h-6 w-full flex-none justify-center gap-2 px-2 md:h-7 md:justify-start"
+								class="data-active:bg-muted group-data-[zone=active]/nav:data-active:shadow-[inset_2px_0_0_var(--foreground)] h-6 w-full flex-none justify-center gap-2 px-2 md:h-7 md:justify-start"
 							>
 								<info.icon class="size-4 shrink-0" />
 								<span class="hidden min-w-0 flex-1 truncate text-left md:inline">{info.label}</span>
@@ -366,18 +471,33 @@
 			<div class="flex min-h-0 min-w-0 flex-1 flex-col">
 				<div class="flex items-center gap-2 px-2 pt-2 sm:px-4 sm:pt-3">
 					<h2 class="min-w-0 flex-1 truncate text-sm font-medium">
-						{labelOf(tab)}
-						<span class="text-muted-foreground font-normal">· {serviceOf(tab).global ? 'all regions' : region}</span>
+						{#if inRecords && hostedZone}
+							<button class="text-muted-foreground hover:text-foreground font-normal" onclick={closeZone} title="Back to zones (Esc)">{labelOf(tab)}</button>
+							<span class="text-muted-foreground font-normal">›</span>
+							{#if flowRecord}
+								<button class="text-muted-foreground hover:text-foreground font-normal" onclick={() => (flowRecord = null)} title="Back to records (Esc)">{hostedZone.name}</button>
+								<span class="text-muted-foreground font-normal">› flow</span>
+							{:else}
+								{hostedZone.name}
+								<span class="text-muted-foreground font-normal">· {records.loading ? '…' : records.items.length} records</span>
+							{/if}
+						{:else}
+							{labelOf(tab)}
+							<span class="text-muted-foreground font-normal">· {serviceOf(tab).global ? 'all regions' : region}</span>
+						{/if}
 					</h2>
-					<div class="relative w-40 shrink-0 sm:w-56 {tab === 'cost' ? 'invisible' : ''}">
+					<div class="relative w-40 shrink-0 sm:w-56 {tab === 'cost' || inFlow ? 'invisible' : ''}">
 						<Search class="text-muted-foreground absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
 						<Input class="h-8 pl-8" placeholder="Filter  /" bind:value={query} bind:ref={filter} />
 					</div>
 				</div>
 				<div class="flex min-h-0 flex-1" bind:clientWidth={bodyWidth}>
 				<div
-					class="relative min-h-0 min-w-0 flex-1 px-2 sm:px-4 {filling ? 'overflow-hidden pb-2' : 'overflow-auto'} {panelAlone ? 'hidden' : ''}"
+					class="relative min-h-0 min-w-0 flex-1 px-2 sm:px-4 {filling ? 'overflow-hidden pb-2' : 'overflow-auto'} {panelAlone ? 'hidden' : ''} {zone === 'nav' ? '[&_tr[data-selected]]:shadow-none!' : ''}"
 					bind:this={scroller}
+					role="region"
+					aria-label="List"
+					onpointerdown={() => (zone = 'list')}
 				>
 					{#if commandOpen}
 						<AwsCommandBar
@@ -388,15 +508,39 @@
 						/>
 					{/if}
 					{#each LISTS as kind (kind)}
-						<Tabs.Content value={kind} data-tab={kind}>
-							<ResourceTable
-								list={lists[kind]}
-								rows={rows[kind]}
-								columns={specOf(kind).columns(now)}
-								key={specOf(kind).key}
-								bind:cursor={cursors[kind]}
-								onActivate={() => (panelOpen = true)}
-							/>
+						<Tabs.Content value={kind} data-tab={kind} class={kind === 'route53' && inFlow ? 'h-full' : ''}>
+							{#if kind === 'route53' && hostedZone}
+								{#if flowRecord}
+									<RecordFlow
+										bind:this={flowView}
+										{profile}
+										{region}
+										zoneId={hostedZone.id}
+										record={flowRecord}
+										onClose={() => (flowRecord = null)}
+									/>
+								{:else}
+									<div data-records>
+										<ResourceTable
+											list={records}
+											rows={recordRows}
+											columns={RECORDS.columns()}
+											key={RECORDS.key}
+											bind:cursor={recordCursor}
+											onActivate={(r) => openFlow(r)}
+										/>
+									</div>
+								{/if}
+							{:else}
+								<ResourceTable
+									list={lists[kind]}
+									rows={rows[kind]}
+									columns={specOf(kind).columns(now)}
+									key={specOf(kind).key}
+									bind:cursor={cursors[kind]}
+									onActivate={(row) => (kind === 'route53' ? openZone(row as HostedZone) : (panelOpen = true))}
+								/>
+							{/if}
 						</Tabs.Content>
 					{/each}
 					<Tabs.Content value="cost" data-tab="cost" class="h-full">
@@ -425,8 +569,15 @@
 		<footer class="text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 border-t px-2 py-2 text-xs sm:px-4">
 			<span class="hidden sm:inline"><Kbd>j</Kbd> <Kbd>k</Kbd> move</span>
 			<span class="hidden md:inline"><Kbd>1</Kbd>–<Kbd>9</Kbd> <Kbd>[</Kbd> <Kbd>]</Kbd> services</span>
+			<span><Kbd>Tab</Kbd> {zone === 'nav' ? 'to list' : 'to sidebar'}</span>
 			<span><Kbd>:</Kbd> services</span>
-			{#if tab !== 'cost'}
+			{#if tab === 'route53' && !inRecords}
+				<span><Kbd>Enter</Kbd> records</span>
+			{:else if inRecords && !inFlow}
+				<span><Kbd>f</Kbd> flow graph</span>
+				<span><Kbd>Esc</Kbd> zones</span>
+			{/if}
+			{#if tab !== 'cost' && !inFlow}
 				<span><Kbd>d</Kbd> {detailsOpen ? 'close details' : 'details'}</span>
 			{/if}
 			{#if tab !== 'cost'}<span><Kbd>/</Kbd> filter</span>{/if}

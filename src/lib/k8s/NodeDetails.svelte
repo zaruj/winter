@@ -3,10 +3,12 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
 	import {
+		nodeStats,
 		nodeUsage,
 		streamKind,
 		streamNode,
 		type NodeDetail,
+		type NodeStats,
 		type NodeUsage,
 		type PodSummary
 	} from '#lib/k8s/api.js';
@@ -14,8 +16,15 @@
 	import { openLogs, openShell } from '#lib/k8s/pod-actions.js';
 	import PodTable from '#lib/k8s/PodTable.svelte';
 	import { ResourceList } from '#lib/k8s/resource-list.svelte.js';
-	import UsageBar from '#lib/k8s/UsageBar.svelte';
+	import MetricCard from '#lib/k8s/MetricCard.svelte';
+	import type { Usage } from '#lib/k8s/PodTable.svelte';
 	import { clamp, moveCursor, plain } from '#lib/keys.svelte.js';
+	import Cpu from '@lucide/svelte/icons/cpu';
+	import MemoryStick from '@lucide/svelte/icons/memory-stick';
+	import Boxes from '@lucide/svelte/icons/boxes';
+	import HardDrive from '@lucide/svelte/icons/hard-drive';
+	import Network from '@lucide/svelte/icons/network';
+	import Activity from '@lucide/svelte/icons/activity';
 	import ChevronLeft from '@lucide/svelte/icons/chevron-left';
 	import ChevronRight from '@lucide/svelte/icons/chevron-right';
 	import RefreshCw from '@lucide/svelte/icons/refresh-cw';
@@ -42,6 +51,11 @@
 	const node = new ResourceList<NodeDetail>();
 	const pods = new ResourceList<PodSummary>();
 	let usage = $state<NodeUsage | null>(null);
+	/** From the kubelet; null when it cannot be read (then CPU and memory come from metrics-server). */
+	let stats = $state<NodeStats | null>(null);
+	/** Network bytes per second, from the last two readings. */
+	let rates = $state<{ rx: number; tx: number } | null>(null);
+	let lastReading: { rx: number; tx: number; at: number } | null = null;
 	let now = $state(Date.now());
 	let podsArea: HTMLElement | undefined = $state();
 	/** Pods that fit in the pod area, so the list pages instead of scrolling. */
@@ -90,6 +104,30 @@
 		node.load((sink) => streamNode(ctx, node_, sink));
 		pods.load((sink) => streamKind('pods', ctx, null, sink, `spec.nodeName=${node_}`));
 		refreshUsage();
+		refreshStats();
+	}
+
+	async function refreshStats() {
+		const ctx = context;
+		const node_ = name;
+		try {
+			const found = await nodeStats(ctx, node_);
+			if (ctx !== context || node_ !== name) return;
+			stats = found;
+			const at = found?.time ? Date.parse(found.time) : Date.now();
+			if (found?.networkRx != null && found.networkTx != null) {
+				if (lastReading && at > lastReading.at) {
+					const seconds = (at - lastReading.at) / 1000;
+					rates = {
+						rx: Math.max(0, (found.networkRx - lastReading.rx) / seconds),
+						tx: Math.max(0, (found.networkTx - lastReading.tx) / seconds)
+					};
+				}
+				if (!lastReading || at > lastReading.at) lastReading = { rx: found.networkRx, tx: found.networkTx, at };
+			}
+		} catch {
+			if (ctx === context && node_ === name) stats = null;
+		}
 	}
 
 	async function refreshUsage() {
@@ -110,6 +148,9 @@
 			node.reset();
 			pods.reset();
 			usage = null;
+			stats = null;
+			rates = null;
+			lastReading = null;
 			load();
 		});
 	});
@@ -122,9 +163,12 @@
 	// metrics-server has no watch; poll it.
 	$effect(() => {
 		const usageTimer = setInterval(refreshUsage, 15_000);
+		// The kubelet updates its stats every few seconds; the network rate needs two readings.
+		const statsTimer = setInterval(refreshStats, 5_000);
 		const clock = setInterval(() => (now = Date.now()), 10_000);
 		return () => {
 			clearInterval(usageTimer);
+			clearInterval(statsTimer);
 			clearInterval(clock);
 		};
 	});
@@ -165,6 +209,26 @@
 		type === 'Ready' ? status !== 'True' : status === 'True';
 
 	const quantity = (value: string | undefined) => value ?? '-';
+
+	const cpuUsed = $derived(stats?.cpuMillis ?? usage?.cpuMillis ?? null);
+	const memoryUsed = $derived(stats?.memoryWorkingSet ?? usage?.memoryBytes ?? null);
+	const percent = (used: number | null | undefined, total: number | null | undefined) =>
+		used != null && total ? (used / total) * 100 : null;
+	/** Before two kubelet readings (it refreshes every 10–15 s), there is no rate yet. */
+	const rate = (perSecond: number | undefined) =>
+		perSecond !== undefined ? `${bytes(perSecond)}/s` : stats?.networkRx != null ? 'measuring…' : '-';
+	const pressure = (p: number | null | undefined) => (p == null ? null : `pressure ${p.toFixed(p < 10 ? 1 : 0)}%`);
+
+	/** Pod usage from the kubelet, for the pod list. */
+	const podUsage = $derived<Map<string, Usage> | null>(
+		stats
+			? new Map(stats.pods.map((p) => [`${p.namespace}/${p.name}`, { cpuMillis: p.cpuMillis, memoryBytes: p.memoryWorkingSet }]))
+			: null
+	);
+	/** The busiest pods on the node, by CPU. */
+	const topPods = $derived(
+		stats ? [...stats.pods].sort((a, b) => (b.cpuMillis ?? 0) - (a.cpuMillis ?? 0)).slice(0, 5) : []
+	);
 </script>
 
 {#snippet field(label: string, value: string | null | undefined)}
@@ -199,6 +263,61 @@
 		</Button>
 	</header>
 
+	{#if detail}
+		<!-- Live usage, as cards: from the kubelet every 5 s (CPU and memory from metrics-server without it). -->
+		<div class="grid shrink-0 grid-cols-2 gap-2 border-b p-3 @lg:grid-cols-3 @4xl:grid-cols-6" data-metric-cards>
+			<MetricCard
+				icon={Cpu}
+				label="CPU"
+				percent={percent(cpuUsed, detail.cpuMillis)}
+				value={cpuUsed == null ? '-' : cpu(Math.round(cpuUsed))}
+				sub="of {cpu(detail.cpuMillis)} cores"
+				note={pressure(stats?.cpuPressure)}
+			/>
+			<MetricCard
+				icon={MemoryStick}
+				label="Memory"
+				percent={percent(memoryUsed, detail.memoryBytes)}
+				value={bytes(memoryUsed)}
+				sub="of {bytes(detail.memoryBytes)}"
+				note={stats?.memoryAvailable != null ? `${bytes(stats.memoryAvailable)} free` : pressure(stats?.memoryPressure)}
+			/>
+			<MetricCard
+				icon={Boxes}
+				label="Pods"
+				percent={pods.loading && !pods.items.length ? null : percent(running, detail.pods)}
+				value={pods.loading && !pods.items.length ? '-' : String(running)}
+				sub="of {detail.pods ?? '-'}"
+				note={pods.items.length > running ? `${pods.items.length - running} not running` : null}
+			/>
+			<MetricCard
+				icon={HardDrive}
+				label="Disk"
+				percent={percent(stats?.fsUsed, stats?.fsCapacity)}
+				value={bytes(stats?.fsUsed)}
+				sub="of {bytes(stats?.fsCapacity)}"
+				note={stats?.imageFsUsed != null ? `images ${bytes(stats.imageFsUsed)}` : null}
+			/>
+			<MetricCard
+				icon={Network}
+				label="Network"
+				value="↓ {rate(rates?.rx)}"
+				sub="↑ {rate(rates?.tx)}"
+				note={stats?.networkRx != null ? `total ${bytes(stats.networkRx)} in, ${bytes(stats.networkTx)} out` : null}
+			/>
+			<MetricCard
+				icon={Activity}
+				label="Processes"
+				value={stats?.processes == null ? '-' : String(stats.processes)}
+				sub={stats?.swapUsed ? `swap ${bytes(stats.swapUsed)}` : 'on the node'}
+				note={stats?.ioPressure != null ? `io ${pressure(stats.ioPressure)}` : null}
+			/>
+		</div>
+		{#if !stats && !usage}
+			<p class="text-muted-foreground px-3 pt-2 text-[11px]">Usage needs access to the kubelet's stats (nodes/proxy) or metrics-server.</p>
+		{/if}
+	{/if}
+
 	<!-- Info and pods side by side, or stacked on narrow windows. Nothing scrolls: pods page, and taints and labels clip to the room left. -->
 	<div class="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden p-3 @xl:grid @xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
 		<div class="flex min-h-0 flex-col overflow-hidden">
@@ -213,27 +332,25 @@
 
 			{#if detail}
 				<div class="flex min-h-0 flex-1 flex-col gap-3">
-					<section class="grid shrink-0 grid-cols-3 gap-3" data-resources>
-						<div>
-							<div class="text-muted-foreground mb-1">CPU</div>
-							<UsageBar used={usage?.cpuMillis} total={detail.cpuMillis} format={cpu} />
-						</div>
-						<div>
-							<div class="text-muted-foreground mb-1">Memory</div>
-							<UsageBar used={usage?.memoryBytes} total={detail.memoryBytes} format={bytes} />
-						</div>
-						<div>
-							<div class="text-muted-foreground mb-1">Pods</div>
-							<UsageBar
-								used={pods.loading && !pods.items.length ? null : running}
-								total={detail.pods}
-								format={(v) => (v == null ? '-' : String(v))}
-							/>
-						</div>
-						{#if !usage}
-							<p class="text-muted-foreground col-span-3 -mt-2 text-[11px]">CPU and memory use need metrics-server.</p>
-						{/if}
-					</section>
+					{#if topPods.length}
+						<section class="shrink-0" data-top-pods>
+							{@render heading('Busiest pods')}
+							<ul class="grid gap-0.5">
+								{#each topPods as p (p.namespace + '/' + p.name)}
+									<li class="flex min-w-0 items-center gap-2">
+										<span class="min-w-0 flex-1 truncate" title="{p.namespace}/{p.name}">
+											<span class="text-muted-foreground">{p.namespace}/</span>{p.name}
+										</span>
+										<span class="w-12 shrink-0 text-right tabular-nums">{p.cpuMillis == null ? '-' : p.cpuMillis < 0.5 ? '0m' : cpu(Math.round(p.cpuMillis))}</span>
+										<span class="bg-muted h-1 w-12 shrink-0 overflow-hidden rounded-full">
+											<span class="block h-full rounded-full bg-sky-500" style="width: {Math.min(100, percent(p.cpuMillis, detail.cpuMillis) ?? 0)}%"></span>
+										</span>
+										<span class="text-muted-foreground w-14 shrink-0 text-right tabular-nums">{bytes(p.memoryWorkingSet)}</span>
+									</li>
+								{/each}
+							</ul>
+						</section>
+					{/if}
 
 					<section class="shrink-0">
 						{@render heading('System')}
@@ -338,6 +455,7 @@
 					rows={pagePods}
 					{now}
 					compact
+					usage={podUsage}
 					bind:cursor={() => cursor - start, (i) => (cursor = start + i)}
 				/>
 			</div>

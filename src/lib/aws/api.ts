@@ -256,3 +256,93 @@ export function getDetail(
 ): Promise<DetailSection[]> {
   return invoke("aws_detail", { profile, region, kind, id });
 }
+
+/** A Route 53 record set. */
+export interface DnsRecord {
+  name: string;
+  type: string;
+  ttl: number | null;
+  /** Plain values; empty for an alias. */
+  values: string[];
+  /** Alias target's DNS name. */
+  alias: string | null;
+  aliasZone: string | null;
+  evaluateHealth: boolean;
+  setIdentifier: string | null;
+  /** `weight 10`, `latency ap-southeast-1`, `failover PRIMARY`, `geo TH`, `multivalue`. */
+  routing: string | null;
+  healthCheck: string | null;
+}
+
+export function listRecords(
+  profile: string,
+  region: string,
+  zoneId: string,
+): Promise<DnsRecord[]> {
+  return invoke("aws_route53_records", { profile, region, zoneId });
+}
+
+export type FlowKind =
+  | "record"
+  | "host"
+  | "loadbalancer"
+  | "listener"
+  | "targetgroup"
+  | "instance"
+  | "ip"
+  | "interface"
+  | "lambda"
+  | "service"
+  | "action"
+  | "note";
+
+export type FlowTone = "ok" | "pending" | "off" | "bad";
+
+export interface FlowNode {
+  /** A node sent again replaces the earlier one. */
+  id: string;
+  kind: FlowKind;
+  title: string;
+  subtitle: string | null;
+  tone: FlowTone | null;
+  facts: [string, string][];
+  /** Hops from the record. */
+  depth: number;
+}
+
+export interface FlowEdge {
+  from: string;
+  to: string;
+  label: string | null;
+  tone: FlowTone | null;
+}
+
+export interface FlowUpdate {
+  nodes: FlowNode[];
+  edges: FlowEdge[];
+  done: boolean;
+}
+
+/**
+ * Follows a record to the load balancers, target groups and targets behind it; `onUpdate`
+ * gets what each step found. `region` is where plain addresses are looked up.
+ */
+export function traceRecord(
+  profile: string,
+  region: string,
+  zoneId: string,
+  record: DnsRecord,
+  onUpdate: (update: FlowUpdate) => void,
+): Promise<void> {
+  return invoke("aws_record_flow", {
+    profile,
+    region,
+    record: {
+      zoneId,
+      name: record.name,
+      type: record.type,
+      setIdentifier: record.setIdentifier,
+    },
+    onUpdate: new Channel<FlowUpdate>(onUpdate),
+  });
+}
