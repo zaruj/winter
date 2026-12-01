@@ -45,12 +45,15 @@
 	let edges = $state.raw<FlowEdge[]>([]);
 	let done = $state(false);
 	let error = $state<string | null>(null);
+	/** Profiles whose accounts could not be searched, with why. */
+	let skipped = $state<[string, string][]>([]);
 	let selected = $state<string | null>(null);
 	let scroller: HTMLElement | undefined = $state();
 
 	const l = $derived(layout(nodes, edges));
 	const current = $derived(selected ? nodes.get(selected) : undefined);
 	const unhealthy = $derived(edges.filter((e) => e.tone === 'bad').length);
+	const accounts = $derived(new Set([...nodes.values()].map((n) => n.account)).size);
 
 	const ICONS: Record<FlowKind, Component> = {
 		record: Globe,
@@ -90,18 +93,22 @@
 		off: 'stroke-muted-foreground/50',
 		none: 'stroke-sky-500'
 	};
+	/** Into another account, when health does not colour the edge. */
+	const CROSS_STROKE = 'stroke-violet-500';
 
 	let generation = 0;
 	export async function trace() {
 		const mine = ++generation;
 		nodes = new Map();
 		edges = [];
+		skipped = [];
 		done = false;
 		error = null;
 		try {
 			await traceRecord(profile, region, zoneId, record, (update) => {
 				if (mine !== generation) return;
 				({ nodes, edges } = merge(nodes, edges, update));
+				if (update.skipped) skipped = update.skipped;
 				if (update.done) done = true;
 				if (!selected || !nodes.has(selected)) selected = nodes.keys().next().value ?? null;
 			});
@@ -173,7 +180,17 @@
 					<span class="text-destructive">{error}</span>
 				{:else}
 					{nodes.size} resource{nodes.size === 1 ? '' : 's'}
+					{#if accounts > 1}<span class="text-violet-600 dark:text-violet-400">· {accounts} accounts</span>{/if}
 					{#if unhealthy}<span class="text-red-600 dark:text-red-400">· {unhealthy} unhealthy target{unhealthy === 1 ? '' : 's'}</span>{/if}
+				{/if}
+				{#if skipped.length}
+					<span
+						class="text-amber-600 dark:text-amber-400"
+						title={skipped.map(([p, why]) => `${p}: ${why}`).join('\n')}
+						data-flow-skipped
+					>
+						· not searched: {skipped.map(([p]) => p).join(', ')}
+					</span>
 				{/if}
 			</div>
 		</div>
@@ -193,7 +210,7 @@
 					{@const b = l.placed.get(e.to)}
 					{#if a && b}
 						{@const d = edgePath(a, b)}
-						{@const stroke = EDGE_STROKE[e.tone ?? 'none']}
+						{@const stroke = e.cross && !e.tone ? CROSS_STROKE : EDGE_STROKE[e.tone ?? 'none']}
 						{@const lit = selected === e.from || selected === e.to}
 						<path {d} fill="none" class="{stroke} opacity-25" stroke-width={lit ? 3 : 2} />
 						{#if e.tone !== 'bad' && e.tone !== 'off'}
@@ -242,6 +259,15 @@
 						{#if n.subtitle}<span class="text-muted-foreground block truncate text-[10px]">{n.subtitle}</span>{/if}
 					</span>
 					{#if n.tone}<span class="size-2 shrink-0 rounded-full {TONE_DOT[n.tone]}" title={n.tone}></span>{/if}
+					{#if n.account && l.parent.get(n.id) && nodes.get(l.parent.get(n.id) ?? '')?.account !== n.account}
+						<span
+							class="absolute -top-2 right-2 max-w-[70%] truncate rounded-full border border-violet-500/40 bg-violet-500/15 px-1.5 text-[9px] leading-3.5 font-medium text-violet-700 backdrop-blur dark:text-violet-300"
+							title="Account {n.account}"
+							data-flow-account
+						>
+							{n.account}
+						</span>
+					{/if}
 				</button>
 			{/each}
 		</div>
@@ -265,6 +291,7 @@
 		<span><Kbd>r</Kbd> trace again</span>
 		<span class="inline-flex items-center gap-1"><span class="h-0.5 w-4 rounded bg-emerald-500"></span>healthy</span>
 		<span class="inline-flex items-center gap-1"><span class="h-0.5 w-4 rounded bg-red-500"></span>unhealthy</span>
+		<span class="inline-flex items-center gap-1"><span class="h-0.5 w-4 rounded bg-violet-500"></span>another account</span>
 		<span class="ml-auto"><Kbd>Esc</Kbd> back to records</span>
 	</div>
 </div>

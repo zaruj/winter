@@ -34,7 +34,10 @@ Desktop app: Rust core + Tauri v2 GUI (SvelteKit, Tailwind CSS, shadcn-svelte).
   opened recently come first. On Route 53, `Enter` lists a zone's records and `f` draws where a
   record leads: alias or CNAME → load balancer → listeners and rules → target groups →
   instances, IPs or Lambda functions, following an NLB into the ALB behind it and plain
-  addresses to the instance or interface that owns them (in the page's region). Read-only.
+  addresses to the instance or interface that owns them (in the page's region). What is not in
+  the profile's own account (a load balancer, a hosted zone, a public address) is looked for in
+  the accounts of every other profile in `~/.aws/config`, one profile per account; such nodes
+  carry the account, and profiles that cannot sign in are listed as not searched. Read-only.
 - **GitHub Actions**: sign in with a token (from the GitHub CLI, `GH_TOKEN`, or one you paste,
   kept in the macOS Keychain), pick a repository, then follow its workflow runs, each run's
   jobs and steps, and job logs. Runs in progress update by themselves. Read-only.

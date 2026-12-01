@@ -3,14 +3,21 @@
 //! (instances, IPs, Lambda functions, or another load balancer, followed in turn). Plain A
 //! records are matched to the network interface that owns the address.
 //!
+//! What is not in the record's own account is looked for in the accounts of every other profile
+//! in the AWS config (one profile per account): a load balancer by the name in its DNS name, a
+//! host name in their hosted zones, a public address in their interfaces. Profiles that cannot
+//! sign in are skipped and listed.
+//!
 //! The trace is breadth first and streamed: each step sends the nodes and edges it found, so the
-//! GUI draws the graph as it grows. A step that cannot be read (no permission, another account)
-//! leaves a note instead of failing the trace.
+//! GUI draws the graph as it grows. A step that cannot be read (no permission) leaves a note
+//! instead of failing the trace.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::time::Duration;
 
 use aws_sdk_ec2::types::Filter;
+use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 
 use super::{Aws, aws_error};
@@ -23,6 +30,9 @@ const MAX_DEPTH: u32 = 12;
 const MAX_TARGETS: usize = 40;
 /// Route 53 records listed per zone; big zones are cut here.
 pub(super) const MAX_RECORDS: usize = 1000;
+/// How long a profile may take to sign in before it is skipped (e.g. a stuck
+/// `credential_process`).
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10);
 
 // --- records -------------------------------------------------------------------------------
 
@@ -173,7 +183,7 @@ pub(super) async fn zone_records(
 #[serde(rename_all = "lowercase")]
 pub enum FlowKind {
     Record,
-    /// A DNS name outside the account's zones, or an AWS endpoint not followed further.
+    /// A DNS name outside the accounts' zones, or an AWS endpoint not followed further.
     Host,
     LoadBalancer,
     Listener,
@@ -210,6 +220,8 @@ pub struct FlowNode {
     pub subtitle: Option<String>,
     pub tone: Option<FlowTone>,
     pub facts: Vec<(String, String)>,
+    /// Where it was found when not in the record's own account: `profile (account ID)`.
+    pub account: Option<String>,
     /// Hops from the record.
     pub depth: u32,
 }
@@ -223,6 +235,8 @@ pub struct FlowEdge {
     pub label: Option<String>,
     /// Target health, for edges into targets.
     pub tone: Option<FlowTone>,
+    /// Leads into another account.
+    pub cross: bool,
 }
 
 /// What one step of the trace found.
@@ -231,6 +245,8 @@ pub struct FlowEdge {
 pub struct FlowUpdate {
     pub nodes: Vec<FlowNode>,
     pub edges: Vec<FlowEdge>,
+    /// Profiles whose accounts could not be searched, with why; sent when it changes.
+    pub skipped: Option<Vec<(String, String)>>,
     /// The last update of the trace.
     pub done: bool,
 }
@@ -244,6 +260,7 @@ impl FlowNode {
             subtitle: None,
             tone: None,
             facts: Vec::new(),
+            account: None,
             depth: 0,
         }
     }
@@ -271,6 +288,26 @@ impl FlowNode {
 }
 
 // --- what the trace reads ------------------------------------------------------------------
+
+/// Which credentials and region a call uses.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct At {
+    pub profile: String,
+    pub region: String,
+}
+
+impl At {
+    fn new(profile: &str, region: &str) -> Self {
+        Self {
+            profile: profile.to_owned(),
+            region: region.to_owned(),
+        }
+    }
+
+    fn in_region(&self, region: &str) -> Self {
+        Self::new(&self.profile, region)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ZoneRef {
@@ -367,43 +404,50 @@ pub(crate) struct Interface {
 
 /// The AWS calls a trace makes; a fake one in tests.
 pub(crate) trait Source: Sync {
-    fn zones(&self) -> impl Future<Output = Result<Vec<ZoneRef>>> + Send;
-    fn records(&self, zone_id: &str) -> impl Future<Output = Result<Vec<DnsRecord>>> + Send;
+    /// Every profile in the AWS config files.
+    fn profiles(&self) -> impl Future<Output = Vec<String>> + Send;
+    /// The account a profile signs in to.
+    fn account(&self, profile: &str) -> impl Future<Output = Result<String>> + Send;
+    fn zones(&self, profile: &str) -> impl Future<Output = Result<Vec<ZoneRef>>> + Send;
+    fn records(
+        &self,
+        profile: &str,
+        zone_id: &str,
+    ) -> impl Future<Output = Result<Vec<DnsRecord>>> + Send;
     /// Application, network, gateway and classic load balancers of a region.
-    fn load_balancers(&self, region: &str) -> impl Future<Output = Result<Vec<Lb>>> + Send;
+    fn load_balancers(&self, at: &At) -> impl Future<Output = Result<Vec<Lb>>> + Send;
+    /// Load balancers called `name` (none when there is no such one).
+    fn find_load_balancer(
+        &self,
+        at: &At,
+        name: &str,
+    ) -> impl Future<Output = Result<Vec<Lb>>> + Send;
     /// With their rules. ELBv2 only.
     fn listeners(
         &self,
-        region: &str,
+        at: &At,
         lb_arn: &str,
     ) -> impl Future<Output = Result<Vec<Listener>>> + Send;
     fn target_groups(
         &self,
-        region: &str,
+        at: &At,
         arns: &[String],
     ) -> impl Future<Output = Result<Vec<TargetGroup>>> + Send;
-    fn targets(
-        &self,
-        region: &str,
-        group_arn: &str,
-    ) -> impl Future<Output = Result<Vec<Target>>> + Send;
+    fn targets(&self, at: &At, group_arn: &str)
+    -> impl Future<Output = Result<Vec<Target>>> + Send;
     /// Instances behind a classic load balancer, with their health.
     fn classic_targets(
         &self,
-        region: &str,
+        at: &At,
         name: &str,
     ) -> impl Future<Output = Result<Vec<Target>>> + Send;
     fn instances(
         &self,
-        region: &str,
+        at: &At,
         ids: &[String],
     ) -> impl Future<Output = Result<Vec<Instance>>> + Send;
     /// Interfaces that hold this address, private or public.
-    fn interfaces(
-        &self,
-        region: &str,
-        ip: &str,
-    ) -> impl Future<Output = Result<Vec<Interface>>> + Send;
+    fn interfaces(&self, at: &At, ip: &str) -> impl Future<Output = Result<Vec<Interface>>> + Send;
 }
 
 // --- where a host name points --------------------------------------------------------------
@@ -462,6 +506,17 @@ fn classify(host: &str) -> HostKind {
     }
 }
 
+/// The load balancer's name in its DNS name: `internal-web-123.<region>.elb.amazonaws.com` and
+/// `edge-0a1b.elb.<region>.amazonaws.com` are `web` and `edge`. DNS names do not say which
+/// account a load balancer is in, but its name finds it there in one call.
+fn lb_name(host: &str) -> Option<String> {
+    let first = host_key(host);
+    let first = first.split('.').next()?;
+    let first = first.strip_prefix("internal-").unwrap_or(first);
+    let (name, _) = first.rsplit_once('-')?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 /// The zone (of `zones`) that `host` belongs to: the longest matching suffix.
 fn zone_of<'z>(host: &str, zones: &'z [ZoneRef]) -> Option<&'z ZoneRef> {
     zones
@@ -496,6 +551,21 @@ fn lb_tone(state: Option<&str>) -> Option<FlowTone> {
     })
 }
 
+/// RFC 1918 and other addresses only reachable inside a VPC. The same private address can be
+/// in use in unrelated accounts, so only public ones are looked for in other accounts.
+fn is_private(ip: &str) -> bool {
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1])
+        }
+        Ok(std::net::IpAddr::V6(v6)) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => false,
+    }
+}
+
 fn record_id(zone: &str, r: &DnsRecord) -> String {
     format!(
         "record:{zone}:{}:{}:{}",
@@ -524,22 +594,23 @@ fn record_node(zone: &str, r: &DnsRecord) -> FlowNode {
         .fact("Health check", r.health_check.clone().unwrap_or_default())
         .fact(
             "Evaluate health",
-            if r.alias.is_some() {
-                if r.evaluate_health { "yes" } else { "no" }
-            } else {
-                ""
+            match (&r.alias, r.evaluate_health) {
+                (Some(_), true) => "yes",
+                (Some(_), false) => "no",
+                (None, _) => "",
             },
         )
+        .fact("Zone", zone)
 }
 
-fn lb_id(region: &str, lb: &Lb) -> String {
+fn lb_id(at: &At, lb: &Lb) -> String {
     match &lb.arn {
         Some(arn) => format!("lb:{arn}"),
-        None => format!("lb:classic:{region}:{}", lb.name),
+        None => format!("lb:classic:{}:{}:{}", at.profile, at.region, lb.name),
     }
 }
 
-fn lb_node(region: &str, lb: &Lb) -> FlowNode {
+fn lb_node(at: &At, lb: &Lb) -> FlowNode {
     let kind = match lb.kind.as_str() {
         "application" => "ALB",
         "network" => "NLB",
@@ -547,13 +618,14 @@ fn lb_node(region: &str, lb: &Lb) -> FlowNode {
         "classic" => "Classic ELB",
         other => other,
     };
-    FlowNode::new(lb_id(region, lb), FlowKind::LoadBalancer, &lb.name)
+    FlowNode::new(lb_id(at, lb), FlowKind::LoadBalancer, &lb.name)
         .sub(format!(
-            "{kind}{} · {region}",
+            "{kind}{} · {}",
             lb.scheme
                 .as_deref()
                 .map(|s| format!(" · {s}"))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            at.region
         ))
         .tone(lb_tone(lb.state.as_deref()))
         .fact("Type", kind)
@@ -561,7 +633,7 @@ fn lb_node(region: &str, lb: &Lb) -> FlowNode {
         .fact("State", lb.state.clone().unwrap_or_default())
         .fact("DNS name", &lb.dns)
         .fact("VPC", lb.vpc.clone().unwrap_or_default())
-        .fact("Region", region)
+        .fact("Region", &at.region)
         .fact("Listeners", lb.classic_listeners.join(", "))
         .fact("ARN", lb.arn.clone().unwrap_or_default())
 }
@@ -619,45 +691,70 @@ fn describe_conditions(parts: &[(String, Vec<String>)]) -> String {
 enum Step {
     Record {
         node: String,
+        at: At,
         record: DnsRecord,
     },
     Lb {
         node: String,
-        region: String,
+        at: At,
         lb: Lb,
     },
     TargetGroup {
         node: String,
-        region: String,
+        at: At,
         group: TargetGroup,
     },
     Ip {
         node: String,
-        region: String,
+        at: At,
         ip: String,
-        port: Option<i32>,
     },
+}
+
+/// One profile per account, the record's own first.
+#[derive(Debug, Clone)]
+struct Account {
+    profile: String,
+    id: String,
 }
 
 struct Tracer<'s, S: Source> {
     src: &'s S,
-    /// Where plain A records and IP targets are looked for.
-    home_region: String,
+    home: At,
     depth: HashMap<String, u32>,
     nodes: HashMap<String, FlowNode>,
     edges: HashSet<(String, String)>,
     queue: VecDeque<Step>,
     update: FlowUpdate,
-    zones: Option<Vec<ZoneRef>>,
+    /// Account ID of each profile that signed in.
+    account_of: HashMap<String, String>,
+    /// Filled the first time something is looked for outside the record's account.
+    accounts: Option<Vec<Account>>,
+    skipped: Vec<(String, String)>,
+    zones: HashMap<String, Vec<ZoneRef>>,
     records: HashMap<String, Vec<DnsRecord>>,
-    lbs: HashMap<String, Vec<Lb>>,
+    lbs: HashMap<At, Vec<Lb>>,
     stopped: bool,
 }
 
 impl<'s, S: Source> Tracer<'s, S> {
+    /// `profile (account)` for nodes outside the record's account.
+    fn label(&self, profile: &str) -> Option<String> {
+        let id = self.account_of.get(profile);
+        let same = id.is_some() && id == self.account_of.get(&self.home.profile);
+        if profile == self.home.profile || same {
+            return None;
+        }
+        Some(match id {
+            Some(id) => format!("{profile} ({id})"),
+            None => profile.to_owned(),
+        })
+    }
+
     /// Adds `node` (unless already there) under `parent`, with an edge; true when it is new.
     fn add(
         &mut self,
+        at: &At,
         parent: Option<&str>,
         mut node: FlowNode,
         label: Option<String>,
@@ -671,6 +768,10 @@ impl<'s, S: Source> Tracer<'s, S> {
                 return false;
             }
             node.depth = parent.and_then(|p| self.depth.get(p)).map_or(0, |d| d + 1);
+            node.account = self.label(&at.profile);
+            if let Some(account) = &node.account {
+                node.facts.push(("Account".into(), account.clone()));
+            }
             self.depth.insert(id.clone(), node.depth);
             self.nodes.insert(id.clone(), node.clone());
             self.update.nodes.push(node);
@@ -679,11 +780,14 @@ impl<'s, S: Source> Tracer<'s, S> {
             && from != id
             && self.edges.insert((from.to_owned(), id.clone()))
         {
+            let cross =
+                self.nodes.get(from).map(|n| &n.account) != self.nodes.get(&id).map(|n| &n.account);
             self.update.edges.push(FlowEdge {
                 from: from.to_owned(),
                 to: id,
                 label,
                 tone,
+                cross,
             });
         }
         new
@@ -699,13 +803,13 @@ impl<'s, S: Source> Tracer<'s, S> {
         }
     }
 
-    fn note(&mut self, parent: &str, what: &str, detail: impl Into<String>) {
+    fn note(&mut self, at: &At, parent: &str, what: &str, detail: impl Into<String>) {
         let detail = detail.into();
         let id = format!("note:{parent}:{what}");
         let node = FlowNode::new(id, FlowKind::Note, what)
             .sub(detail.clone())
             .fact("Why", detail);
-        self.add(Some(parent), node, None, None);
+        self.add(at, Some(parent), node, None, None);
     }
 
     fn deep(&self, node: &str) -> bool {
@@ -716,67 +820,164 @@ impl<'s, S: Source> Tracer<'s, S> {
         std::mem::take(&mut self.update)
     }
 
-    async fn zones(&mut self) -> Vec<ZoneRef> {
-        if self.zones.is_none() {
-            self.zones = Some(self.src.zones().await.unwrap_or_default());
+    /// Every account the profiles sign in to, one profile each, the record's own first. Signs
+    /// in to all profiles at once, the first time it is needed.
+    async fn accounts(&mut self) -> Vec<Account> {
+        if let Some(a) = &self.accounts {
+            return a.clone();
         }
-        self.zones.clone().unwrap_or_default()
+        let src = self.src;
+        let mut profiles = src.profiles().await;
+        profiles.retain(|p| p != &self.home.profile);
+        profiles.insert(0, self.home.profile.clone());
+        let signed = join_all(profiles.iter().map(|p| src.account(p))).await;
+        let mut accounts: Vec<Account> = Vec::new();
+        for (profile, result) in profiles.into_iter().zip(signed) {
+            match result {
+                Ok(id) => {
+                    self.account_of.insert(profile.clone(), id.clone());
+                    if !accounts.iter().any(|a| a.id == id) {
+                        accounts.push(Account { profile, id });
+                    }
+                }
+                Err(e) => self.skipped.push((profile, e.to_string())),
+            }
+        }
+        self.update.skipped = Some(self.skipped.clone());
+        self.accounts = Some(accounts.clone());
+        accounts
     }
 
-    async fn records(&mut self, zone: &str) -> Result<Vec<DnsRecord>> {
+    /// Accounts other than the one `profile` signs in to.
+    async fn others(&mut self, profile: &str) -> Vec<Account> {
+        let accounts = self.accounts().await;
+        let mine = self.account_of.get(profile).cloned();
+        accounts
+            .into_iter()
+            .filter(|a| Some(&a.id) != mine.as_ref() && a.profile != profile)
+            .collect()
+    }
+
+    async fn zones(&mut self, profile: &str) -> Vec<ZoneRef> {
+        if let Some(z) = self.zones.get(profile) {
+            return z.clone();
+        }
+        let z = self.src.zones(profile).await.unwrap_or_default();
+        self.zones.insert(profile.to_owned(), z.clone());
+        z
+    }
+
+    async fn records(&mut self, profile: &str, zone: &str) -> Result<Vec<DnsRecord>> {
         if let Some(r) = self.records.get(zone) {
             return Ok(r.clone());
         }
-        let r = self.src.records(zone).await?;
+        let r = self.src.records(profile, zone).await?;
         self.records.insert(zone.to_owned(), r.clone());
         Ok(r)
     }
 
-    async fn lbs(&mut self, region: &str) -> Result<Vec<Lb>> {
-        if let Some(l) = self.lbs.get(region) {
+    async fn lbs(&mut self, at: &At) -> Result<Vec<Lb>> {
+        if let Some(l) = self.lbs.get(at) {
             return Ok(l.clone());
         }
-        let l = self.src.load_balancers(region).await?;
-        self.lbs.insert(region.to_owned(), l.clone());
+        let l = self.src.load_balancers(at).await?;
+        self.lbs.insert(at.clone(), l.clone());
         Ok(l)
     }
 
     fn push_lb(
         &mut self,
+        at: &At,
         parent: &str,
-        region: &str,
         lb: Lb,
         label: Option<String>,
         tone: Option<FlowTone>,
     ) {
-        let node = lb_node(region, &lb);
+        let node = lb_node(at, &lb);
         let id = node.id.clone();
-        if self.add(Some(parent), node, label, tone) {
+        if self.add(at, Some(parent), node, label, tone) {
             self.queue.push_back(Step::Lb {
                 node: id,
-                region: region.to_owned(),
+                at: at.clone(),
                 lb,
             });
         }
     }
 
+    /// The load balancer with DNS name `h` in another account than `at`'s, asking all of them
+    /// at once.
+    async fn find_elsewhere(&mut self, at: &At, h: &str) -> Option<(At, Lb)> {
+        let name = lb_name(h)?;
+        let others = self.others(&at.profile).await;
+        let src = self.src;
+        let found = join_all(others.iter().map(|a| {
+            let there = at.region.clone();
+            let name = name.clone();
+            async move {
+                let at = At::new(&a.profile, &there);
+                (src.find_load_balancer(&at, &name).await, at)
+            }
+        }))
+        .await;
+        let mut hit = None;
+        for (result, there) in found {
+            match result {
+                Ok(lbs) => {
+                    if hit.is_none()
+                        && let Some(lb) = lbs.into_iter().find(|lb| host_key(&lb.dns) == h)
+                    {
+                        hit = Some((there, lb));
+                    }
+                }
+                Err(e) => self.skip(&there.profile, e.to_string()),
+            }
+        }
+        hit
+    }
+
+    fn skip(&mut self, profile: &str, why: String) {
+        if !self.skipped.iter().any(|(p, _)| p == profile) {
+            self.skipped.push((profile.to_owned(), why));
+            self.update.skipped = Some(self.skipped.clone());
+        }
+    }
+
     /// Follows a DNS name (alias or CNAME target) from `parent`.
-    async fn host(&mut self, parent: &str, host: &str, label: &str) {
+    async fn host(&mut self, at: &At, parent: &str, host: &str, label: &str) {
         let h = host_key(host);
         match classify(&h) {
-            HostKind::Elb { region } => match self.lbs(&region).await {
-                Ok(lbs) => match lbs.into_iter().find(|lb| host_key(&lb.dns) == h) {
-                    Some(lb) => self.push_lb(parent, &region, lb, Some(label.to_owned()), None),
-                    None => {
-                        let node = FlowNode::new(format!("host:{h}"), FlowKind::Host, &h)
-                            .sub(format!("load balancer not found in {region}"))
-                            .tone(Some(FlowTone::Off));
-                        self.add(Some(parent), node, Some(label.to_owned()), None);
+            HostKind::Elb { region } => {
+                let here = at.in_region(&region);
+                let found = match self.lbs(&here).await {
+                    Ok(lbs) => lbs.into_iter().find(|lb| host_key(&lb.dns) == h),
+                    Err(e) => {
+                        self.skip(&here.profile, e.to_string());
+                        None
                     }
-                },
-                Err(e) => self.note(parent, "Load balancers not readable", e.to_string()),
-            },
-            HostKind::Other => self.account_host(parent, &h, label).await,
+                };
+                let found = match found {
+                    Some(lb) => Some((here.clone(), lb)),
+                    None => self.find_elsewhere(&here, &h).await,
+                };
+                match found {
+                    Some((there, lb)) => {
+                        self.push_lb(&there, parent, lb, Some(label.to_owned()), None)
+                    }
+                    None => {
+                        let searched = self.accounts().await.len();
+                        let node = FlowNode::new(format!("host:{h}"), FlowKind::Host, &h)
+                            .sub(format!(
+                                "load balancer not found in {searched} account{} ({region})",
+                                if searched == 1 { "" } else { "s" }
+                            ))
+                            .tone(Some(FlowTone::Off))
+                            .fact("DNS name", &h)
+                            .fact("Name", lb_name(&h).unwrap_or_default());
+                        self.add(at, Some(parent), node, Some(label.to_owned()), None);
+                    }
+                }
+            }
+            HostKind::Other => self.account_host(at, parent, &h, label).await,
             other => {
                 let service = match other {
                     HostKind::CloudFront => "CloudFront distribution",
@@ -791,24 +992,59 @@ impl<'s, S: Source> Tracer<'s, S> {
                     .sub(format!("{service} · not followed further"))
                     .fact("Service", service)
                     .fact("DNS name", &h);
-                self.add(Some(parent), node, Some(label.to_owned()), None);
+                self.add(at, Some(parent), node, Some(label.to_owned()), None);
             }
         }
     }
 
-    /// A name in one of the account's zones: its records; otherwise an outside host.
-    async fn account_host(&mut self, parent: &str, h: &str, label: &str) {
-        let zones = self.zones().await;
-        let Some(zone) = zone_of(h, &zones).cloned() else {
+    /// The zone `h` belongs to: in `at`'s account if there is one, else in another account.
+    async fn find_zone(&mut self, at: &At, h: &str) -> Option<(String, ZoneRef)> {
+        let mine = self.zones(&at.profile).await;
+        if let Some(z) = zone_of(h, &mine) {
+            return Some((at.profile.clone(), z.clone()));
+        }
+        let others = self.others(&at.profile).await;
+        let src = self.src;
+        let listed = join_all(others.iter().map(|a| src.zones(&a.profile))).await;
+        let mut best: Option<(String, ZoneRef)> = None;
+        for (a, zones) in others.iter().zip(listed) {
+            match zones {
+                Ok(zones) => {
+                    if let Some(z) = zone_of(h, &zones)
+                        && best
+                            .as_ref()
+                            .is_none_or(|(_, b)| z.name.len() > b.name.len())
+                    {
+                        best = Some((a.profile.clone(), z.clone()));
+                    }
+                    self.zones.insert(a.profile.clone(), zones);
+                }
+                Err(e) => self.skip(&a.profile, e.to_string()),
+            }
+        }
+        best
+    }
+
+    /// A name in one of the accounts' zones: its records; otherwise an outside host.
+    async fn account_host(&mut self, at: &At, parent: &str, h: &str, label: &str) {
+        let Some((profile, zone)) = self.find_zone(at, h).await else {
             let node = FlowNode::new(format!("host:{h}"), FlowKind::Host, h)
                 .sub("outside your hosted zones")
                 .fact("DNS name", h);
-            self.add(Some(parent), node, Some(label.to_owned()), None);
+            self.add(at, Some(parent), node, Some(label.to_owned()), None);
             return;
         };
-        let records = match self.records(&zone.id).await {
+        let there = At::new(&profile, &self.home.region);
+        let records = match self.records(&profile, &zone.id).await {
             Ok(r) => r,
-            Err(e) => return self.note(parent, "Zone not readable", format!("{}: {e}", zone.name)),
+            Err(e) => {
+                return self.note(
+                    &there,
+                    parent,
+                    "Zone not readable",
+                    format!("{}: {e}", zone.name),
+                );
+            }
         };
         let found: Vec<DnsRecord> = records
             .into_iter()
@@ -818,59 +1054,52 @@ impl<'s, S: Source> Tracer<'s, S> {
             let node = FlowNode::new(format!("host:{h}"), FlowKind::Host, h)
                 .sub(format!("no A, AAAA or CNAME record in {}", zone.name))
                 .tone(Some(FlowTone::Bad));
-            self.add(Some(parent), node, Some(label.to_owned()), None);
+            self.add(&there, Some(parent), node, Some(label.to_owned()), None);
         }
         for record in found {
             let node = record_node(&zone.id, &record);
             let id = node.id.clone();
-            if self.add(Some(parent), node, Some(label.to_owned()), None) {
-                self.queue.push_back(Step::Record { node: id, record });
+            if self.add(&there, Some(parent), node, Some(label.to_owned()), None) {
+                self.queue.push_back(Step::Record {
+                    node: id,
+                    at: there.clone(),
+                    record,
+                });
             }
         }
     }
 
     async fn expand(&mut self, step: Step) {
         match step {
-            Step::Record { node, record } => self.record(&node, record).await,
-            Step::Lb { node, region, lb } => self.lb(&node, &region, lb).await,
-            Step::TargetGroup {
-                node,
-                region,
-                group,
-            } => self.group(&node, &region, group).await,
-            Step::Ip {
-                node,
-                region,
-                ip,
-                port,
-            } => self.ip(&node, &region, &ip, port).await,
+            Step::Record { node, at, record } => self.record(&at, &node, record).await,
+            Step::Lb { node, at, lb } => self.lb(&at, &node, lb).await,
+            Step::TargetGroup { node, at, group } => self.group(&at, &node, group).await,
+            Step::Ip { node, at, ip } => self.ip(&at, &node, &ip).await,
         }
     }
 
-    async fn record(&mut self, node: &str, r: DnsRecord) {
+    async fn record(&mut self, at: &At, node: &str, r: DnsRecord) {
         if self.deep(node) {
-            return self.note(node, "Stopped", "too many hops");
+            return self.note(at, node, "Stopped", "too many hops");
         }
         if let Some(alias) = &r.alias {
-            return self.host(node, alias, "alias").await;
+            return self.host(at, node, alias, "alias").await;
         }
         match r.kind.as_str() {
             "CNAME" => {
                 for value in &r.values {
-                    self.host(node, value, "CNAME").await;
+                    self.host(at, node, value, "CNAME").await;
                 }
             }
             "A" | "AAAA" => {
-                let region = self.home_region.clone();
                 for ip in &r.values {
-                    let id = format!("ip:{region}:{ip}");
+                    let id = format!("ip:{}:{}:{ip}", at.profile, at.region);
                     let n = FlowNode::new(&id, FlowKind::Ip, ip).fact("Address", ip);
-                    if self.add(Some(node), n, None, None) {
+                    if self.add(at, Some(node), n, None, None) {
                         self.queue.push_back(Step::Ip {
                             node: id,
-                            region: region.clone(),
+                            at: at.clone(),
                             ip: ip.clone(),
-                            port: None,
                         });
                     }
                 }
@@ -879,25 +1108,25 @@ impl<'s, S: Source> Tracer<'s, S> {
                 for (i, value) in r.values.iter().take(20).enumerate() {
                     let n = FlowNode::new(format!("value:{node}:{i}"), FlowKind::Host, value)
                         .sub(format!("{kind} value"));
-                    self.add(Some(node), n, None, None);
+                    self.add(at, Some(node), n, None, None);
                 }
             }
         }
     }
 
-    async fn lb(&mut self, node: &str, region: &str, lb: Lb) {
+    async fn lb(&mut self, at: &At, node: &str, lb: Lb) {
         if self.deep(node) {
-            return self.note(node, "Stopped", "too many hops");
+            return self.note(at, node, "Stopped", "too many hops");
         }
         let Some(arn) = lb.arn.clone() else {
-            return self.classic(node, region, &lb).await;
+            return self.classic(at, node, &lb).await;
         };
-        let listeners = match self.src.listeners(region, &arn).await {
+        let listeners = match self.src.listeners(at, &arn).await {
             Ok(l) => l,
-            Err(e) => return self.note(node, "Listeners not readable", e.to_string()),
+            Err(e) => return self.note(at, node, "Listeners not readable", e.to_string()),
         };
         if listeners.is_empty() {
-            return self.note(node, "No listeners", "nothing is received");
+            return self.note(at, node, "No listeners", "nothing is received");
         }
         let arns: Vec<String> = listeners
             .iter()
@@ -913,10 +1142,10 @@ impl<'s, S: Source> Tracer<'s, S> {
         let groups = if arns.is_empty() {
             Vec::new()
         } else {
-            match self.src.target_groups(region, &arns).await {
+            match self.src.target_groups(at, &arns).await {
                 Ok(g) => g,
                 Err(e) => {
-                    self.note(node, "Target groups not readable", e.to_string());
+                    self.note(at, node, "Target groups not readable", e.to_string());
                     Vec::new()
                 }
             }
@@ -924,23 +1153,20 @@ impl<'s, S: Source> Tracer<'s, S> {
         for l in listeners {
             let port = l.port.map(|p| format!(" :{p}")).unwrap_or_default();
             let lid = format!("listener:{}", l.arn);
+            let rules = l.routes.len();
             let ln = FlowNode::new(&lid, FlowKind::Listener, format!("{}{port}", l.protocol))
                 .sub(match l.certificates {
-                    0 => format!(
-                        "{} rule{}",
-                        l.routes.len(),
-                        if l.routes.len() == 1 { "" } else { "s" }
-                    ),
+                    0 => format!("{rules} rule{}", if rules == 1 { "" } else { "s" }),
                     n => format!(
-                        "{} rules · {n} certificate{}",
-                        l.routes.len(),
+                        "{rules} rule{} · {n} certificate{}",
+                        if rules == 1 { "" } else { "s" },
                         if n == 1 { "" } else { "s" }
                     ),
                 })
                 .fact("Protocol", &l.protocol)
                 .fact("Port", l.port.map(|p| p.to_string()).unwrap_or_default())
                 .fact("Certificates", l.certificates.to_string());
-            self.add(Some(node), ln, None, None);
+            self.add(at, Some(node), ln, None, None);
             for (i, route) in l.routes.iter().enumerate() {
                 match &route.action {
                     Action::Forward(targets) => {
@@ -958,7 +1184,7 @@ impl<'s, S: Source> Tracer<'s, S> {
                                     tg_arn.rsplit('/').nth(1).unwrap_or(tg_arn),
                                 )
                                 .sub("not readable");
-                                self.add(Some(&lid), n, Some(label), None);
+                                self.add(at, Some(&lid), n, Some(label), None);
                                 continue;
                             };
                             let gid = format!("tg:{}", group.arn);
@@ -980,10 +1206,10 @@ impl<'s, S: Source> Tracer<'s, S> {
                                     group.health_check.clone().unwrap_or_default(),
                                 )
                                 .fact("ARN", &group.arn);
-                            if self.add(Some(&lid), gn, Some(label), None) {
+                            if self.add(at, Some(&lid), gn, Some(label), None) {
                                 self.queue.push_back(Step::TargetGroup {
                                     node: gid,
-                                    region: region.to_owned(),
+                                    at: at.clone(),
                                     group,
                                 });
                             }
@@ -999,36 +1225,35 @@ impl<'s, S: Source> Tracer<'s, S> {
                             FlowNode::new(format!("action:{}:{i}", l.arn), FlowKind::Action, title)
                                 .sub(to.clone())
                                 .fact("Does", to.clone());
-                        self.add(Some(&lid), n, Some(route.when.clone()), None);
+                        self.add(at, Some(&lid), n, Some(route.when.clone()), None);
                     }
                 }
             }
         }
     }
 
-    async fn classic(&mut self, node: &str, region: &str, lb: &Lb) {
-        let targets = match self.src.classic_targets(region, &lb.name).await {
+    async fn classic(&mut self, at: &At, node: &str, lb: &Lb) {
+        let targets = match self.src.classic_targets(at, &lb.name).await {
             Ok(t) => t,
-            Err(e) => return self.note(node, "Instances not readable", e.to_string()),
+            Err(e) => return self.note(at, node, "Instances not readable", e.to_string()),
         };
         if targets.is_empty() {
-            return self.note(node, "No instances", "none registered");
+            return self.note(at, node, "No instances", "none registered");
         }
         let label = (!lb.classic_listeners.is_empty()).then(|| lb.classic_listeners.join(", "));
-        self.instances(node, region, &targets, |_| label.clone())
-            .await;
+        self.instances(at, node, &targets, |_| label.clone()).await;
     }
 
     /// Instance targets, looked up together.
     async fn instances(
         &mut self,
+        at: &At,
         parent: &str,
-        region: &str,
         targets: &[Target],
         label: impl Fn(&Target) -> Option<String>,
     ) {
         let ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
-        let found = self.src.instances(region, &ids).await.unwrap_or_default();
+        let found = self.src.instances(at, &ids).await.unwrap_or_default();
         for t in targets {
             let node = match found.iter().find(|i| i.id == t.id) {
                 Some(i) => instance_node(i),
@@ -1041,6 +1266,7 @@ impl<'s, S: Source> Tracer<'s, S> {
                 .collect::<Vec<_>>()
                 .join(" · ");
             self.add(
+                at,
                 Some(parent),
                 node,
                 Some(edge),
@@ -1049,16 +1275,16 @@ impl<'s, S: Source> Tracer<'s, S> {
         }
     }
 
-    async fn group(&mut self, node: &str, region: &str, group: TargetGroup) {
+    async fn group(&mut self, at: &At, node: &str, group: TargetGroup) {
         if self.deep(node) {
-            return self.note(node, "Stopped", "too many hops");
+            return self.note(at, node, "Stopped", "too many hops");
         }
-        let targets = match self.src.targets(region, &group.arn).await {
+        let targets = match self.src.targets(at, &group.arn).await {
             Ok(t) => t,
-            Err(e) => return self.note(node, "Targets not readable", e.to_string()),
+            Err(e) => return self.note(at, node, "Targets not readable", e.to_string()),
         };
         if targets.is_empty() {
-            return self.note(node, "No targets", "none registered");
+            return self.note(at, node, "No targets", "none registered");
         }
         let healthy = targets
             .iter()
@@ -1078,11 +1304,18 @@ impl<'s, S: Source> Tracer<'s, S> {
         });
         let shown = &targets[..total.min(MAX_TARGETS)];
         let port = |t: &Target| t.port.map(|p| format!(":{p}"));
+        let edge = |t: &Target| {
+            [port(t), t.state.clone()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
         match group.target_type.as_str() {
-            "instance" => self.instances(node, region, shown, port).await,
+            "instance" => self.instances(at, node, shown, port).await,
             "ip" => {
                 for t in shown {
-                    let id = format!("ip:{region}:{}", t.id);
+                    let id = format!("ip:{}:{}:{}", at.profile, at.region, t.id);
                     let title = match t.port {
                         Some(p) => format!("{}:{p}", t.id),
                         None => t.id.clone(),
@@ -1092,22 +1325,17 @@ impl<'s, S: Source> Tracer<'s, S> {
                         .fact("Zone", t.zone.clone().unwrap_or_default())
                         .fact("Health", t.state.clone().unwrap_or_default())
                         .fact("Reason", t.reason.clone().unwrap_or_default());
-                    let edge = [port(t), t.state.clone()]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join(" · ");
                     if self.add(
+                        at,
                         Some(node),
                         n,
-                        Some(edge),
+                        Some(edge(t)),
                         t.state.as_deref().map(health_tone),
                     ) {
                         self.queue.push_back(Step::Ip {
                             node: id,
-                            region: region.to_owned(),
+                            at: at.clone(),
                             ip: t.id.clone(),
-                            port: t.port,
                         });
                     }
                 }
@@ -1119,6 +1347,7 @@ impl<'s, S: Source> Tracer<'s, S> {
                         .sub("Lambda function")
                         .fact("ARN", &t.id);
                     self.add(
+                        at,
                         Some(node),
                         n,
                         t.state.clone(),
@@ -1127,23 +1356,18 @@ impl<'s, S: Source> Tracer<'s, S> {
                 }
             }
             "alb" => {
-                let lbs = self.lbs(region).await.unwrap_or_default();
+                let lbs = self.lbs(at).await.unwrap_or_default();
                 for t in shown {
-                    let edge = [port(t), t.state.clone()]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join(" · ");
                     match lbs
                         .iter()
                         .find(|lb| lb.arn.as_deref() == Some(&t.id))
                         .cloned()
                     {
                         Some(lb) => self.push_lb(
+                            at,
                             node,
-                            region,
                             lb,
-                            Some(edge),
+                            Some(edge(t)),
                             t.state.as_deref().map(health_tone),
                         ),
                         None => {
@@ -1153,15 +1377,16 @@ impl<'s, S: Source> Tracer<'s, S> {
                                 t.id.rsplit('/').nth(1).unwrap_or(&t.id),
                             )
                             .sub("ALB not readable");
-                            self.add(Some(node), n, Some(edge), None);
+                            self.add(at, Some(node), n, Some(edge(t)), None);
                         }
                     }
                 }
             }
-            other => self.note(node, "Not followed", format!("{other} targets")),
+            other => self.note(at, node, "Not followed", format!("{other} targets")),
         }
         if total > shown.len() {
             self.note(
+                at,
                 node,
                 "More targets",
                 format!("{} more not drawn", total - shown.len()),
@@ -1169,44 +1394,89 @@ impl<'s, S: Source> Tracer<'s, S> {
         }
     }
 
+    /// The interface that holds `ip`: in `at`'s account, else (public addresses only) in
+    /// another account.
+    async fn find_interface(&mut self, at: &At, node: &str, ip: &str) -> Option<(At, Interface)> {
+        match self.src.interfaces(at, ip).await {
+            Ok(found) => {
+                if let Some(eni) = found.into_iter().next() {
+                    return Some((at.clone(), eni));
+                }
+            }
+            Err(e) => self.note(at, node, "Interfaces not readable", e.to_string()),
+        }
+        if is_private(ip) {
+            return None;
+        }
+        let others = self.others(&at.profile).await;
+        let src = self.src;
+        let found = join_all(others.iter().map(|a| {
+            let there = At::new(&a.profile, &at.region);
+            async move { (src.interfaces(&there, ip).await, there) }
+        }))
+        .await;
+        let mut hit = None;
+        for (result, there) in found {
+            match result {
+                Ok(list) => {
+                    if hit.is_none()
+                        && let Some(eni) = list.into_iter().next()
+                    {
+                        hit = Some((there, eni));
+                    }
+                }
+                Err(e) => self.skip(&there.profile, e.to_string()),
+            }
+        }
+        hit
+    }
+
     /// What owns an address: an instance, a load balancer, or another kind of interface.
-    async fn ip(&mut self, node: &str, region: &str, ip: &str, _port: Option<i32>) {
-        let interfaces = match self.src.interfaces(region, ip).await {
-            Ok(i) => i,
-            Err(e) => return self.note(node, "Interfaces not readable", e.to_string()),
-        };
-        let Some(eni) = interfaces.into_iter().next() else {
-            self.change(node, |n| {
-                n.sub(format!("not found in {region}"))
-                    .tone(Some(FlowTone::Off))
-            });
+    async fn ip(&mut self, at: &At, node: &str, ip: &str) {
+        let Some((there, eni)) = self.find_interface(at, node, ip).await else {
+            let region = at.region.clone();
+            let scope = if is_private(ip) {
+                format!("not found in {region}")
+            } else {
+                format!("not found in any account in {region}")
+            };
+            self.change(node, |n| n.sub(scope).tone(Some(FlowTone::Off)));
             return;
         };
+        let account = self.label(&there.profile);
         self.change(node, |n| {
             n.sub(eni.description.clone())
                 .fact("Interface", &eni.id)
                 .fact("Interface type", eni.kind.clone().unwrap_or_default())
                 .fact("Description", &eni.description)
                 .fact("Zone", eni.zone.clone().unwrap_or_default())
+                .fact(
+                    "Found in",
+                    if there.profile == at.profile {
+                        String::new()
+                    } else {
+                        account.unwrap_or_else(|| there.profile.clone())
+                    },
+                )
         });
         if let Some(instance) = &eni.instance {
             let found = self
                 .src
-                .instances(region, std::slice::from_ref(instance))
+                .instances(&there, std::slice::from_ref(instance))
                 .await
                 .unwrap_or_default();
             let n = match found.first() {
                 Some(i) => instance_node(i),
                 None => FlowNode::new(format!("i:{instance}"), FlowKind::Instance, instance),
             };
-            self.add(Some(node), n, Some(eni.id.clone()), None);
+            self.add(&there, Some(node), n, Some(eni.id.clone()), None);
         } else if let Some(name) = elb_of_interface(&eni.description) {
-            match self.lbs(region).await {
+            match self.lbs(&there).await {
                 Ok(lbs) => match lbs.into_iter().find(|lb| lb.name == name) {
-                    Some(lb) => self.push_lb(node, region, lb, Some(eni.id.clone()), None),
-                    None => self.note(node, "Load balancer not found", name.to_owned()),
+                    Some(lb) => self.push_lb(&there, node, lb, Some(eni.id.clone()), None),
+                    None => self.note(&there, node, "Load balancer not found", name.to_owned()),
                 },
-                Err(e) => self.note(node, "Load balancers not readable", e.to_string()),
+                Err(e) => self.note(&there, node, "Load balancers not readable", e.to_string()),
             }
         } else {
             let n = FlowNode::new(format!("eni:{}", eni.id), FlowKind::Interface, &eni.id)
@@ -1220,20 +1490,21 @@ impl<'s, S: Source> Tracer<'s, S> {
                 .fact("Description", &eni.description)
                 .fact("Private IP", eni.private_ip.clone().unwrap_or_default())
                 .fact("Public IP", eni.public_ip.clone().unwrap_or_default());
-            self.add(Some(node), n, None, None);
+            self.add(&there, Some(node), n, None, None);
         }
     }
 }
 
-/// Traces `record`, sending what each step finds to `on_update`; the last update has `done`.
-/// `region` is where plain addresses are looked up.
+/// Traces `record` (in `profile`'s account), sending what each step finds to `on_update`; the
+/// last update has `done`. `region` is where plain addresses are looked up.
 pub(crate) async fn trace<S: Source>(
     src: &S,
+    profile: &str,
     region: &str,
     record: &RecordRef,
     mut on_update: impl FnMut(FlowUpdate),
 ) -> Result<()> {
-    let records = src.records(&record.zone_id).await?;
+    let records = src.records(profile, &record.zone_id).await?;
     let wanted = host_key(&record.name);
     let found = records
         .into_iter()
@@ -1244,24 +1515,29 @@ pub(crate) async fn trace<S: Source>(
         })
         .ok_or_else(|| Error::Aws(format!("record {} {} not found", record.kind, record.name)))?;
 
+    let home = At::new(profile, region);
     let mut t = Tracer {
         src,
-        home_region: region.to_owned(),
+        home: home.clone(),
         depth: HashMap::new(),
         nodes: HashMap::new(),
         edges: HashSet::new(),
         queue: VecDeque::new(),
         update: FlowUpdate::default(),
-        zones: None,
+        account_of: HashMap::new(),
+        accounts: None,
+        skipped: Vec::new(),
+        zones: HashMap::new(),
         records: HashMap::new(),
         lbs: HashMap::new(),
         stopped: false,
     };
     let root = record_node(&record.zone_id, &found);
     let id = root.id.clone();
-    t.add(None, root, None, None);
+    t.add(&home, None, root, None, None);
     t.queue.push_back(Step::Record {
         node: id.clone(),
+        at: home,
         record: found,
     });
     on_update(t.take());
@@ -1282,6 +1558,7 @@ pub(crate) async fn trace<S: Source>(
             to: "note:limit".into(),
             label: None,
             tone: None,
+            cross: false,
         });
     }
     let mut last = t.take();
@@ -1294,8 +1571,7 @@ pub(crate) async fn trace<S: Source>(
 
 struct AwsSource<'a> {
     aws: &'a Aws,
-    profile: &'a str,
-    /// Route 53 is global; any region signs its calls.
+    /// Route 53 and STS are global; this region signs their calls.
     region: &'a str,
 }
 
@@ -1303,10 +1579,67 @@ fn opt(s: Option<&str>) -> Option<String> {
     s.filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
+fn v2_lb(lb: &aws_sdk_elasticloadbalancingv2::types::LoadBalancer) -> Lb {
+    Lb {
+        arn: opt(lb.load_balancer_arn()),
+        name: lb.load_balancer_name().unwrap_or_default().to_owned(),
+        kind: lb
+            .r#type()
+            .map(|t| t.as_str().to_owned())
+            .unwrap_or_default(),
+        scheme: lb.scheme().map(|s| s.as_str().to_owned()),
+        state: lb
+            .state()
+            .and_then(|s| s.code())
+            .map(|c| c.as_str().to_owned()),
+        dns: lb.dns_name().unwrap_or_default().to_owned(),
+        vpc: opt(lb.vpc_id()),
+        classic_listeners: Vec::new(),
+    }
+}
+
+fn classic_lb(lb: &aws_sdk_elasticloadbalancing::types::LoadBalancerDescription) -> Lb {
+    Lb {
+        arn: None,
+        name: lb.load_balancer_name().unwrap_or_default().to_owned(),
+        kind: "classic".to_owned(),
+        scheme: opt(lb.scheme()),
+        state: None,
+        dns: lb.dns_name().unwrap_or_default().to_owned(),
+        vpc: opt(lb.vpc_id()),
+        classic_listeners: lb
+            .listener_descriptions()
+            .iter()
+            .filter_map(|d| d.listener())
+            .map(|l| {
+                format!(
+                    "{}:{} → {}:{}",
+                    l.protocol(),
+                    l.load_balancer_port(),
+                    l.instance_protocol().unwrap_or(l.protocol()),
+                    l.instance_port()
+                )
+            })
+            .collect(),
+    }
+}
+
 impl Source for AwsSource<'_> {
-    async fn zones(&self) -> Result<Vec<ZoneRef>> {
-        let route53 =
-            aws_sdk_route53::Client::new(&self.aws.config(self.profile, self.region).await);
+    async fn profiles(&self) -> Vec<String> {
+        super::list_profiles()
+            .map(|p| p.into_iter().map(|p| p.name).collect())
+            .unwrap_or_default()
+    }
+
+    async fn account(&self, profile: &str) -> Result<String> {
+        match tokio::time::timeout(SIGN_IN_TIMEOUT, self.aws.connect(profile, self.region)).await {
+            Ok(identity) => Ok(identity?.account),
+            Err(_) => Err(Error::Aws("signing in took too long".into())),
+        }
+    }
+
+    async fn zones(&self, profile: &str) -> Result<Vec<ZoneRef>> {
+        let route53 = aws_sdk_route53::Client::new(&self.aws.config(profile, self.region).await);
         let mut zones = Vec::new();
         let mut pages = route53.list_hosted_zones().into_paginator().send();
         while let Some(page) = pages.next().await {
@@ -1319,9 +1652,8 @@ impl Source for AwsSource<'_> {
         Ok(zones)
     }
 
-    async fn records(&self, zone_id: &str) -> Result<Vec<DnsRecord>> {
-        let route53 =
-            aws_sdk_route53::Client::new(&self.aws.config(self.profile, self.region).await);
+    async fn records(&self, profile: &str, zone_id: &str) -> Result<Vec<DnsRecord>> {
+        let route53 = aws_sdk_route53::Client::new(&self.aws.config(profile, self.region).await);
         Ok(zone_records(&route53, zone_id)
             .await?
             .iter()
@@ -1329,69 +1661,55 @@ impl Source for AwsSource<'_> {
             .collect())
     }
 
-    async fn load_balancers(&self, region: &str) -> Result<Vec<Lb>> {
-        let config = self.aws.config(self.profile, region).await;
+    async fn load_balancers(&self, at: &At) -> Result<Vec<Lb>> {
+        let config = self.aws.config(&at.profile, &at.region).await;
         let v2 = aws_sdk_elasticloadbalancingv2::Client::new(&config);
         let classic = aws_sdk_elasticloadbalancing::Client::new(&config);
         let mut lbs = Vec::new();
         let mut pages = v2.describe_load_balancers().into_paginator().send();
         while let Some(page) = pages.next().await {
             let page = page.map_err(aws_error)?;
-            lbs.extend(page.load_balancers().iter().map(|lb| {
-                Lb {
-                    arn: opt(lb.load_balancer_arn()),
-                    name: lb.load_balancer_name().unwrap_or_default().to_owned(),
-                    kind: lb
-                        .r#type()
-                        .map(|t| t.as_str().to_owned())
-                        .unwrap_or_default(),
-                    scheme: lb.scheme().map(|s| s.as_str().to_owned()),
-                    state: lb
-                        .state()
-                        .and_then(|s| s.code())
-                        .map(|c| c.as_str().to_owned()),
-                    dns: lb.dns_name().unwrap_or_default().to_owned(),
-                    vpc: opt(lb.vpc_id()),
-                    classic_listeners: Vec::new(),
-                }
-            }));
+            lbs.extend(page.load_balancers().iter().map(v2_lb));
         }
         // Few accounts still have classic ones; not being allowed to list them is no failure.
         let mut pages = classic.describe_load_balancers().into_paginator().send();
         while let Some(Ok(page)) = pages.next().await {
-            lbs.extend(page.load_balancer_descriptions().iter().map(|lb| {
-                Lb {
-                    arn: None,
-                    name: lb.load_balancer_name().unwrap_or_default().to_owned(),
-                    kind: "classic".to_owned(),
-                    scheme: opt(lb.scheme()),
-                    state: None,
-                    dns: lb.dns_name().unwrap_or_default().to_owned(),
-                    vpc: opt(lb.vpc_id()),
-                    classic_listeners: lb
-                        .listener_descriptions()
-                        .iter()
-                        .filter_map(|d| d.listener())
-                        .map(|l| {
-                            format!(
-                                "{}:{} → {}:{}",
-                                l.protocol(),
-                                l.load_balancer_port(),
-                                l.instance_protocol().unwrap_or(l.protocol()),
-                                l.instance_port()
-                            )
-                        })
-                        .collect(),
-                }
-            }));
+            lbs.extend(page.load_balancer_descriptions().iter().map(classic_lb));
         }
         Ok(lbs)
     }
 
-    async fn listeners(&self, region: &str, lb_arn: &str) -> Result<Vec<Listener>> {
+    async fn find_load_balancer(&self, at: &At, name: &str) -> Result<Vec<Lb>> {
+        let config = self.aws.config(&at.profile, &at.region).await;
+        let v2 = aws_sdk_elasticloadbalancingv2::Client::new(&config);
+        let classic = aws_sdk_elasticloadbalancing::Client::new(&config);
+        let (v2_out, classic_out) = tokio::join!(
+            v2.describe_load_balancers().names(name).send(),
+            classic
+                .describe_load_balancers()
+                .load_balancer_names(name)
+                .send(),
+        );
+        let mut lbs = match v2_out {
+            Ok(out) => out.load_balancers().iter().map(v2_lb).collect(),
+            Err(e)
+                if e.as_service_error()
+                    .is_some_and(|s| s.is_load_balancer_not_found_exception()) =>
+            {
+                Vec::new()
+            }
+            Err(e) => return Err(aws_error(e)),
+        };
+        if let Ok(out) = classic_out {
+            lbs.extend(out.load_balancer_descriptions().iter().map(classic_lb));
+        }
+        Ok(lbs)
+    }
+
+    async fn listeners(&self, at: &At, lb_arn: &str) -> Result<Vec<Listener>> {
         use aws_sdk_elasticloadbalancingv2::types::{Action as SdkAction, RuleCondition};
         let elb = aws_sdk_elasticloadbalancingv2::Client::new(
-            &self.aws.config(self.profile, region).await,
+            &self.aws.config(&at.profile, &at.region).await,
         );
         let out = elb
             .describe_listeners()
@@ -1549,9 +1867,9 @@ impl Source for AwsSource<'_> {
         Ok(listeners)
     }
 
-    async fn target_groups(&self, region: &str, arns: &[String]) -> Result<Vec<TargetGroup>> {
+    async fn target_groups(&self, at: &At, arns: &[String]) -> Result<Vec<TargetGroup>> {
         let elb = aws_sdk_elasticloadbalancingv2::Client::new(
-            &self.aws.config(self.profile, region).await,
+            &self.aws.config(&at.profile, &at.region).await,
         );
         let out = elb
             .describe_target_groups()
@@ -1587,9 +1905,9 @@ impl Source for AwsSource<'_> {
             .collect())
     }
 
-    async fn targets(&self, region: &str, group_arn: &str) -> Result<Vec<Target>> {
+    async fn targets(&self, at: &At, group_arn: &str) -> Result<Vec<Target>> {
         let elb = aws_sdk_elasticloadbalancingv2::Client::new(
-            &self.aws.config(self.profile, region).await,
+            &self.aws.config(&at.profile, &at.region).await,
         );
         let out = elb
             .describe_target_health()
@@ -1616,9 +1934,10 @@ impl Source for AwsSource<'_> {
             .collect())
     }
 
-    async fn classic_targets(&self, region: &str, name: &str) -> Result<Vec<Target>> {
-        let elb =
-            aws_sdk_elasticloadbalancing::Client::new(&self.aws.config(self.profile, region).await);
+    async fn classic_targets(&self, at: &At, name: &str) -> Result<Vec<Target>> {
+        let elb = aws_sdk_elasticloadbalancing::Client::new(
+            &self.aws.config(&at.profile, &at.region).await,
+        );
         let out = elb
             .describe_instance_health()
             .load_balancer_name(name)
@@ -1638,11 +1957,11 @@ impl Source for AwsSource<'_> {
             .collect())
     }
 
-    async fn instances(&self, region: &str, ids: &[String]) -> Result<Vec<Instance>> {
+    async fn instances(&self, at: &At, ids: &[String]) -> Result<Vec<Instance>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let ec2 = aws_sdk_ec2::Client::new(&self.aws.config(self.profile, region).await);
+        let ec2 = aws_sdk_ec2::Client::new(&self.aws.config(&at.profile, &at.region).await);
         let out = ec2
             .describe_instances()
             .set_instance_ids(Some(ids.to_vec()))
@@ -1674,8 +1993,8 @@ impl Source for AwsSource<'_> {
             .collect())
     }
 
-    async fn interfaces(&self, region: &str, ip: &str) -> Result<Vec<Interface>> {
-        let ec2 = aws_sdk_ec2::Client::new(&self.aws.config(self.profile, region).await);
+    async fn interfaces(&self, at: &At, ip: &str) -> Result<Vec<Interface>> {
+        let ec2 = aws_sdk_ec2::Client::new(&self.aws.config(&at.profile, &at.region).await);
         let field = if is_private(ip) {
             "addresses.private-ip-address"
         } else {
@@ -1703,20 +2022,6 @@ impl Source for AwsSource<'_> {
     }
 }
 
-/// RFC 1918 and other addresses only reachable inside a VPC.
-fn is_private(ip: &str) -> bool {
-    match ip.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1])
-        }
-        Ok(std::net::IpAddr::V6(v6)) => (v6.segments()[0] & 0xfe00) == 0xfc00,
-        Err(_) => false,
-    }
-}
-
 impl Aws {
     /// A hosted zone's record sets (up to 1000).
     pub async fn route53_records(
@@ -1733,8 +2038,8 @@ impl Aws {
             .collect())
     }
 
-    /// Follows a record to what serves it; see the module docs. `region` is where plain
-    /// addresses are looked for.
+    /// Follows a record to what serves it, into the accounts of other profiles too; see the
+    /// module docs. `region` is where plain addresses are looked for.
     pub async fn record_flow(
         &self,
         profile: &str,
@@ -1742,12 +2047,8 @@ impl Aws {
         record: &RecordRef,
         on_update: impl FnMut(FlowUpdate),
     ) -> Result<()> {
-        let src = AwsSource {
-            aws: self,
-            profile,
-            region,
-        };
-        trace(&src, region, record, on_update).await
+        let src = AwsSource { aws: self, region };
+        trace(&src, profile, region, record, on_update).await
     }
 }
 
@@ -1794,6 +2095,24 @@ mod tests {
     }
 
     #[test]
+    fn reads_names_from_load_balancer_dns_names() {
+        let name = |h: &str| lb_name(h);
+        assert_eq!(
+            name("dualstack.my-web-1234567890.ap-southeast-1.elb.amazonaws.com").as_deref(),
+            Some("my-web")
+        );
+        assert_eq!(
+            name("internal-api-42.us-east-1.elb.amazonaws.com").as_deref(),
+            Some("api")
+        );
+        assert_eq!(
+            name("edge-0a1b2c3d4e.elb.eu-west-1.amazonaws.com").as_deref(),
+            Some("edge")
+        );
+        assert_eq!(name("nodash.elb.eu-west-1.amazonaws.com"), None);
+    }
+
+    #[test]
     fn finds_the_closest_zone() {
         let zones = vec![
             ZoneRef {
@@ -1837,35 +2156,61 @@ mod tests {
         }
     }
 
-    /// One zone: `www` (CNAME) → `app` (alias) → NLB → ALB target → host/path rules → instance
-    /// and IP target groups; the IP belongs to an instance.
+    const NLB: &str = "arn:aws:elasticloadbalancing:ap-southeast-1:222:loadbalancer/net/edge/1";
+    const ALB: &str = "arn:aws:elasticloadbalancing:ap-southeast-1:222:loadbalancer/app/web/2";
+
+    /// Profile `a` (account 111) has zone example.com:
+    /// - `www` CNAME `app`, an alias to NLB `edge` in profile `b` (account 222), whose target is
+    ///   ALB `web` there, with host/path rules to instance and IP target groups;
+    /// - `db` A 10.0.0.9 (an interface of `a`) and 203.0.113.1 (nobody's);
+    /// - `shop` CNAME `shop.partner.net`, a zone of `b`: A 198.51.100.7, an instance of `b`.
+    ///
+    /// `b2` signs in to account 222 too; `broken` cannot sign in.
     struct Fake;
 
-    const NLB: &str = "arn:aws:elasticloadbalancing:ap-southeast-1:1:loadbalancer/net/edge/1";
-    const ALB: &str = "arn:aws:elasticloadbalancing:ap-southeast-1:1:loadbalancer/app/web/2";
-
     impl Source for Fake {
-        async fn zones(&self) -> Result<Vec<ZoneRef>> {
-            Ok(vec![ZoneRef {
-                id: "Z1".into(),
-                name: "example.com".into(),
-            }])
+        async fn profiles(&self) -> Vec<String> {
+            ["broken", "a", "b", "b2"].map(str::to_owned).to_vec()
         }
-        async fn records(&self, zone_id: &str) -> Result<Vec<DnsRecord>> {
-            assert_eq!(zone_id, "Z1");
-            Ok(vec![
-                record("www.example.com", "CNAME", &["app.example.com"], None),
-                record(
-                    "app.example.com",
-                    "A",
-                    &[],
-                    Some("dualstack.edge-1.elb.ap-southeast-1.amazonaws.com."),
-                ),
-                record("db.example.com", "A", &["10.0.0.9", "203.0.113.1"], None),
-            ])
+        async fn account(&self, profile: &str) -> Result<String> {
+            match profile {
+                "a" => Ok("111".into()),
+                "b" | "b2" => Ok("222".into()),
+                _ => Err(Error::Aws("token expired".into())),
+            }
         }
-        async fn load_balancers(&self, region: &str) -> Result<Vec<Lb>> {
-            assert_eq!(region, "ap-southeast-1");
+        async fn zones(&self, profile: &str) -> Result<Vec<ZoneRef>> {
+            Ok(match profile {
+                "a" => vec![ZoneRef {
+                    id: "Z1".into(),
+                    name: "example.com".into(),
+                }],
+                "b" | "b2" => vec![ZoneRef {
+                    id: "Z2".into(),
+                    name: "partner.net".into(),
+                }],
+                _ => panic!("zones of {profile}"),
+            })
+        }
+        async fn records(&self, profile: &str, zone_id: &str) -> Result<Vec<DnsRecord>> {
+            Ok(match (profile, zone_id) {
+                ("a", "Z1") => vec![
+                    record("www.example.com", "CNAME", &["app.example.com"], None),
+                    record(
+                        "app.example.com",
+                        "A",
+                        &[],
+                        Some("dualstack.edge-1.elb.ap-southeast-1.amazonaws.com."),
+                    ),
+                    record("db.example.com", "A", &["10.0.0.9", "203.0.113.1"], None),
+                    record("shop.example.com", "CNAME", &["shop.partner.net"], None),
+                ],
+                ("b", "Z2") => vec![record("shop.partner.net", "A", &["198.51.100.7"], None)],
+                other => panic!("records {other:?}"),
+            })
+        }
+        async fn load_balancers(&self, at: &At) -> Result<Vec<Lb>> {
+            assert_eq!(at.region, "ap-southeast-1");
             let lb = |arn: &str, name: &str, kind: &str, dns: &str| Lb {
                 arn: Some(arn.into()),
                 name: name.into(),
@@ -1876,22 +2221,31 @@ mod tests {
                 vpc: None,
                 classic_listeners: vec![],
             };
-            Ok(vec![
-                lb(
-                    NLB,
-                    "edge",
-                    "network",
-                    "edge-1.elb.ap-southeast-1.amazonaws.com",
-                ),
-                lb(
-                    ALB,
-                    "web",
-                    "application",
-                    "web-2.ap-southeast-1.elb.amazonaws.com",
-                ),
-            ])
+            Ok(match at.profile.as_str() {
+                "b" => vec![
+                    lb(
+                        NLB,
+                        "edge",
+                        "network",
+                        "edge-1.elb.ap-southeast-1.amazonaws.com",
+                    ),
+                    lb(
+                        ALB,
+                        "web",
+                        "application",
+                        "web-2.ap-southeast-1.elb.amazonaws.com",
+                    ),
+                ],
+                _ => vec![],
+            })
         }
-        async fn listeners(&self, _: &str, lb: &str) -> Result<Vec<Listener>> {
+        async fn find_load_balancer(&self, at: &At, name: &str) -> Result<Vec<Lb>> {
+            assert_ne!(at.profile, "broken", "skipped before");
+            let all = self.load_balancers(at).await?;
+            Ok(all.into_iter().filter(|lb| lb.name == name).collect())
+        }
+        async fn listeners(&self, at: &At, lb: &str) -> Result<Vec<Listener>> {
+            assert_eq!(at.profile, "b");
             Ok(if lb == NLB {
                 vec![Listener {
                     arn: "l-nlb".into(),
@@ -1926,7 +2280,7 @@ mod tests {
                 }]
             })
         }
-        async fn target_groups(&self, _: &str, arns: &[String]) -> Result<Vec<TargetGroup>> {
+        async fn target_groups(&self, _: &At, arns: &[String]) -> Result<Vec<TargetGroup>> {
             Ok(arns
                 .iter()
                 .map(|arn| TargetGroup {
@@ -1944,7 +2298,7 @@ mod tests {
                 })
                 .collect())
         }
-        async fn targets(&self, _: &str, group: &str) -> Result<Vec<Target>> {
+        async fn targets(&self, _: &At, group: &str) -> Result<Vec<Target>> {
             let t = |id: &str, state: &str| Target {
                 id: id.into(),
                 port: Some(80),
@@ -1958,10 +2312,10 @@ mod tests {
                 _ => vec![t("i-1", "healthy"), t("i-2", "unhealthy")],
             })
         }
-        async fn classic_targets(&self, _: &str, _: &str) -> Result<Vec<Target>> {
+        async fn classic_targets(&self, _: &At, _: &str) -> Result<Vec<Target>> {
             Ok(vec![])
         }
-        async fn instances(&self, _: &str, ids: &[String]) -> Result<Vec<Instance>> {
+        async fn instances(&self, _: &At, ids: &[String]) -> Result<Vec<Instance>> {
             Ok(ids
                 .iter()
                 .map(|id| Instance {
@@ -1975,49 +2329,80 @@ mod tests {
                 })
                 .collect())
         }
-        async fn interfaces(&self, _: &str, ip: &str) -> Result<Vec<Interface>> {
-            Ok(match ip {
-                "10.0.1.5" | "10.0.0.9" => vec![Interface {
-                    id: "eni-1".into(),
-                    description: "aws-K8S-i-3".into(),
-                    kind: Some("interface".into()),
-                    instance: Some("i-3".into()),
-                    private_ip: Some(ip.into()),
-                    public_ip: None,
-                    zone: None,
-                }],
+        async fn interfaces(&self, at: &At, ip: &str) -> Result<Vec<Interface>> {
+            let eni = |id: &str, instance: &str| Interface {
+                id: id.into(),
+                description: format!("eni of {instance}"),
+                kind: Some("interface".into()),
+                instance: Some(instance.into()),
+                private_ip: Some(ip.into()),
+                public_ip: None,
+                zone: None,
+            };
+            Ok(match (at.profile.as_str(), ip) {
+                ("b", "10.0.1.5") => vec![eni("eni-1", "i-3")],
+                ("a", "10.0.0.9") => vec![eni("eni-2", "i-4")],
+                ("b", "198.51.100.7") => vec![eni("eni-3", "i-9")],
                 _ => vec![],
             })
         }
     }
 
-    fn run(name: &str, kind: &str) -> (Vec<FlowNode>, Vec<FlowEdge>, usize) {
-        let mut nodes: Vec<FlowNode> = Vec::new();
-        let mut edges = Vec::new();
-        let mut updates = 0;
-        let r = RecordRef {
+    struct Run {
+        nodes: Vec<FlowNode>,
+        edges: Vec<FlowEdge>,
+        skipped: Vec<(String, String)>,
+        updates: usize,
+    }
+
+    impl Run {
+        fn node(&self, title: &str) -> &FlowNode {
+            self.nodes
+                .iter()
+                .find(|n| n.title == title)
+                .unwrap_or_else(|| panic!("no {title}"))
+        }
+        fn edge(&self, from: &str, to: &str) -> &FlowEdge {
+            let (from, to) = (&self.node(from).id, &self.node(to).id);
+            self.edges
+                .iter()
+                .find(|e| &e.from == from && &e.to == to)
+                .unwrap()
+        }
+    }
+
+    fn run(name: &str, kind: &str) -> Run {
+        let mut r = Run {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            skipped: Vec::new(),
+            updates: 0,
+        };
+        let record = RecordRef {
             zone_id: "Z1".into(),
             name: name.into(),
             kind: kind.into(),
             set_identifier: None,
         };
-        futures::executor::block_on(trace(&Fake, "ap-southeast-1", &r, |u| {
-            updates += 1;
+        futures::executor::block_on(trace(&Fake, "a", "ap-southeast-1", &record, |u| {
+            r.updates += 1;
             for n in u.nodes {
-                nodes.retain(|m| m.id != n.id);
-                nodes.push(n);
+                r.nodes.retain(|m| m.id != n.id);
+                r.nodes.push(n);
             }
-            edges.extend(u.edges);
+            r.edges.extend(u.edges);
+            if let Some(s) = u.skipped {
+                r.skipped = s;
+            }
         }))
         .unwrap();
-        (nodes, edges, updates)
+        r
     }
 
     #[test]
-    fn follows_a_record_through_load_balancers() {
-        let (nodes, edges, updates) = run("www.example.com.", "CNAME");
-        assert!(updates > 3, "streamed in steps");
-        let titles: Vec<&str> = nodes.iter().map(|n| n.title.as_str()).collect();
+    fn follows_a_record_into_another_account() {
+        let r = run("www.example.com.", "CNAME");
+        assert!(r.updates > 3, "streamed in steps");
         for want in [
             "www.example.com",
             "app.example.com",
@@ -2034,53 +2419,68 @@ mod tests {
             "10.0.1.5:80",
             "node-i-3",
         ] {
-            assert!(titles.contains(&want), "missing {want} in {titles:?}");
+            r.node(want);
         }
-        let depth = |t: &str| nodes.iter().find(|n| n.title == t).unwrap().depth;
         assert_eq!(
             (
-                depth("www.example.com"),
-                depth("app.example.com"),
-                depth("edge")
+                r.node("www.example.com").depth,
+                r.node("app.example.com").depth,
+                r.node("edge").depth,
+                r.node("node-i-3").depth
             ),
-            (0, 1, 2)
+            (0, 1, 2, 9)
         );
-        assert_eq!(depth("node-i-3"), 9);
-        let edge = |from: &str, to: &str| {
-            let id = |t: &str| nodes.iter().find(|n| n.title == t).unwrap().id.clone();
-            edges
-                .iter()
-                .find(|e| e.from == id(from) && e.to == id(to))
-                .cloned()
-        };
+        // Found in b's account, which b2 shares; broken is listed as not searched.
+        assert_eq!(r.node("app.example.com").account, None);
+        assert_eq!(r.node("edge").account.as_deref(), Some("b (222)"));
+        assert_eq!(r.node("node-i-3").account.as_deref(), Some("b (222)"));
+        assert!(r.edge("app.example.com", "edge").cross);
+        assert!(!r.edge("edge", "TCP :443").cross);
         assert_eq!(
-            edge("HTTPS :443", "tg-ip").unwrap().label.as_deref(),
+            r.skipped,
+            vec![("broken".to_owned(), "token expired".to_owned())]
+        );
+
+        assert_eq!(
+            r.edge("HTTPS :443", "tg-ip").label.as_deref(),
             Some("path /api/*")
         );
-        let bad = edge("tg-web", "node-i-2").unwrap();
+        let bad = r.edge("tg-web", "node-i-2");
         assert_eq!(
             (bad.label.as_deref(), bad.tone),
             (Some(":80 · unhealthy"), Some(FlowTone::Bad))
         );
-        let web = nodes.iter().find(|n| n.title == "tg-web").unwrap();
+        let web = r.node("tg-web");
         assert_eq!(web.tone, Some(FlowTone::Pending), "1 of 2 healthy");
         assert!(web.facts.contains(&("Healthy".into(), "1 of 2".into())));
     }
 
     #[test]
+    fn follows_a_cname_into_another_accounts_zone() {
+        let r = run("shop.example.com", "CNAME");
+        let there = r.node("shop.partner.net");
+        assert_eq!(there.account.as_deref(), Some("b (222)"));
+        assert!(r.edge("shop.example.com", "shop.partner.net").cross);
+        let ip = r.node("198.51.100.7");
+        assert_eq!(ip.subtitle.as_deref(), Some("eni of i-9"));
+        r.edge("198.51.100.7", "node-i-9");
+    }
+
+    #[test]
     fn matches_addresses_to_interfaces() {
-        let (nodes, edges, _) = run("db.example.com", "A");
-        let private = nodes.iter().find(|n| n.title == "10.0.0.9").unwrap();
-        assert_eq!(private.subtitle.as_deref(), Some("aws-K8S-i-3"));
+        let r = run("db.example.com", "A");
+        let private = r.node("10.0.0.9");
+        assert_eq!(private.subtitle.as_deref(), Some("eni of i-4"));
         assert!(
-            edges
+            r.edges
                 .iter()
-                .any(|e| e.from == private.id && e.to == "i:i-3")
+                .any(|e| e.from == private.id && e.to == "i:i-4")
         );
-        let public = nodes.iter().find(|n| n.title == "203.0.113.1").unwrap();
+        // A public address is looked for in every account before giving up.
+        let public = r.node("203.0.113.1");
         assert_eq!(
             public.subtitle.as_deref(),
-            Some("not found in ap-southeast-1")
+            Some("not found in any account in ap-southeast-1")
         );
         assert_eq!(public.tone, Some(FlowTone::Off));
     }
@@ -2093,6 +2493,8 @@ mod tests {
             kind: "A".into(),
             set_identifier: None,
         };
-        assert!(futures::executor::block_on(trace(&Fake, "ap-southeast-1", &r, |_| {})).is_err());
+        assert!(
+            futures::executor::block_on(trace(&Fake, "a", "ap-southeast-1", &r, |_| {})).is_err()
+        );
     }
 }

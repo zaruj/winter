@@ -306,6 +306,8 @@ export interface FlowNode {
   subtitle: string | null;
   tone: FlowTone | null;
   facts: [string, string][];
+  /** Where it was found when not in the record's own account: `profile (account ID)`. */
+  account: string | null;
   /** Hops from the record. */
   depth: number;
 }
@@ -315,17 +317,22 @@ export interface FlowEdge {
   to: string;
   label: string | null;
   tone: FlowTone | null;
+  /** Leads into another account. */
+  cross: boolean;
 }
 
 export interface FlowUpdate {
   nodes: FlowNode[];
   edges: FlowEdge[];
+  /** Profiles whose accounts could not be searched, with why; set when it changes. */
+  skipped: [string, string][] | null;
   done: boolean;
 }
 
 /**
- * Follows a record to the load balancers, target groups and targets behind it; `onUpdate`
- * gets what each step found. `region` is where plain addresses are looked up.
+ * Follows a record to the load balancers, target groups and targets behind it, into the
+ * accounts of every other profile when it leaves this one; `onUpdate` gets what each step
+ * found. `region` is where plain addresses are looked up.
  */
 export function traceRecord(
   profile: string,
