@@ -112,10 +112,23 @@
 				[['J', 'K'], 'Scroll the details (Esc closes)'],
 				[['Enter'], 'Route 53: a zone\'s records'],
 				[['f'], 'Route 53 record: flow graph to its load balancers and targets (h j k l move, r again)'],
+				[['s'], 'In a flow graph: simulate traffic from an IP (port, host, path optional); where it stops turns red'],
 				[['[', ']'], 'Previous / next service'],
 				[['j', 'k'], 'Move'],
 				[['/'], 'Filter'],
 				[['r'], 'Refresh (on Cost overview: only the cost, which AWS bills)']
+			]
+		},
+		{
+			title: 'Network Explorer (AWS › Networking)',
+			keys: [
+				[['type'], 'Search VPCs, subnets, security groups, ALBs, NLBs, target groups, gateways in every account'],
+				[['↑', '↓'], 'Move (j / k outside the search)'],
+				[['Enter'], 'Graph: what the resource leads to'],
+				[['s'], 'Simulate traffic from an IP through the graph'],
+				[['h', 'j', 'k', 'l'], 'Move in the graph'],
+				[['r'], 'Search the accounts again; in the graph: trace again'],
+				[['Esc'], 'Close the simulation, then back to the search']
 			]
 		},
 		{

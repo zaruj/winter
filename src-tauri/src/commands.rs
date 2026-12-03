@@ -9,9 +9,9 @@ use serde::Serialize;
 use tauri::State;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use winter_core::aws::{
-    Aws, Bucket, CostOverview, DbInstance, DnsRecord, EbsVolume, Ec2Instance, EksCluster,
-    FlowUpdate, HostedZone, Identity, LoadBalancer, MskCluster, ProfileInfo, RecordRef, Section,
-    SecurityGroup, Vpc,
+    Aws, Bucket, CostOverview, DbInstance, DnsRecord, EbsVolume, Ec2Instance, EksCluster, FlowEdge,
+    FlowNode, FlowUpdate, HostedZone, Identity, LoadBalancer, MskCluster, NetSearchUpdate,
+    NetStart, Packet, ProfileInfo, RecordRef, Section, SecurityGroup, Simulation, Vpc,
 };
 use winter_core::github::{Account, GitHub, Job, Repo, Run, RunsPage, Workflow};
 use winter_core::k8s::{
@@ -511,6 +511,47 @@ pub async fn aws_record_flow(
             let _ = on_update.send(u);
         })
         .await?)
+}
+
+/// Networking resources of every account (one profile each) in `region`, for the network
+/// explorer's search, sent list by list (see `winter_core::aws::Aws::network_search`).
+#[tauri::command]
+pub async fn aws_network_search(
+    aws: State<'_, Aws>,
+    profile: String,
+    region: String,
+    on_update: Channel<NetSearchUpdate>,
+) -> CommandResult<()> {
+    Ok(aws
+        .network_search(&profile, &region, |u| {
+            let _ = on_update.send(u);
+        })
+        .await?)
+}
+
+/// What a network explorer result leads to, sent step by step as the record flow is.
+#[tauri::command]
+pub async fn aws_network_flow(
+    aws: State<'_, Aws>,
+    start: NetStart,
+    on_update: Channel<FlowUpdate>,
+) -> CommandResult<()> {
+    Ok(aws
+        .network_flow(&start, |u| {
+            let _ = on_update.send(u);
+        })
+        .await?)
+}
+
+/// Sends `packet` through a flow graph and says where it goes and where it stops.
+#[tauri::command]
+pub async fn aws_simulate(
+    aws: State<'_, Aws>,
+    nodes: Vec<FlowNode>,
+    edges: Vec<FlowEdge>,
+    packet: Packet,
+) -> CommandResult<Simulation> {
+    Ok(aws.simulate(&nodes, &edges, &packet).await?)
 }
 
 /// Spend this month and last, forecast, daily spend and top services (billed by AWS per call).

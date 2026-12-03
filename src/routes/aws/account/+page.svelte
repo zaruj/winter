@@ -22,6 +22,7 @@
 	import { RECORDS, specOf } from '#lib/aws/Columns.svelte';
 	import RecordFlow from '#lib/aws/RecordFlow.svelte';
 	import CostOverview from '#lib/aws/CostOverview.svelte';
+	import NetworkExplorer from '#lib/aws/NetworkExplorer.svelte';
 	import { matches } from '#lib/k8s/format.js';
 	import { ResourceList } from '#lib/k8s/resource-list.svelte.js';
 	import ResourceTable from '#lib/k8s/ResourceTable.svelte';
@@ -43,6 +44,7 @@
 	const region = $derived(page.url.searchParams.get('region') ?? 'us-east-1');
 
 	const labelOf = (kind: View) => serviceOf(kind).label;
+	const isList = (v: View): v is AwsKind => v !== 'cost' && v !== 'netx';
 
 	type Connection =
 		| { state: 'connecting' }
@@ -65,6 +67,7 @@
 	/** The list and the panel share the width; too narrow for both, the panel takes it all. */
 	let bodyWidth = $state(0);
 	let cost: CostOverview | undefined = $state();
+	let explorer: NetworkExplorer | undefined = $state();
 	/** Route 53 zone whose records are shown instead of the zone list (Enter). */
 	let hostedZone = $state<HostedZone | null>(null);
 	const records = new ResourceList<DnsRecord>();
@@ -76,11 +79,10 @@
 	const inRecords = $derived(tab === 'route53' && hostedZone !== null);
 	const inFlow = $derived(inRecords && flowRecord !== null);
 
-	const detailsOpen = $derived(panelOpen && tab !== 'cost' && !inFlow);
+	const detailsOpen = $derived(panelOpen && isList(tab) && !inFlow);
 	const panelAlone = $derived(detailsOpen && bodyWidth < 760);
 	/** A view that fills the area instead of a scrolling list. */
-	const filling = $derived(tab === 'cost' || inFlow);
-	const isList = (v: View): v is AwsKind => v !== 'cost';
+	const filling = $derived(tab === 'cost' || tab === 'netx' || inFlow);
 
 	type Item = AwsKinds[AwsKind];
 	const lists = Object.fromEntries(LISTS.map((k) => [k, new ResourceList<Item>()])) as Record<
@@ -261,6 +263,8 @@
 		}
 		// The flow graph takes its own keys (h j k l, r, Esc) before the page's.
 		if (!inFilter && inFlow && flowView?.handleKey(event)) return true;
+		// So does the network explorer (j k Enter / r, and its graph's keys), except in the sidebar.
+		if (!inFilter && tab === 'netx' && zone === 'list' && explorer?.handleKey(event)) return true;
 		if (!inFilter && plain(event) && event.key === ':') {
 			commandOpen = true;
 			return true;
@@ -483,10 +487,10 @@
 							{/if}
 						{:else}
 							{labelOf(tab)}
-							<span class="text-muted-foreground font-normal">· {serviceOf(tab).global ? 'all regions' : region}</span>
+							<span class="text-muted-foreground font-normal">· {tab === 'netx' ? `every account · ${region}` : serviceOf(tab).global ? 'all regions' : region}</span>
 						{/if}
 					</h2>
-					<div class="relative w-40 shrink-0 sm:w-56 {tab === 'cost' || inFlow ? 'invisible' : ''}">
+					<div class="relative w-40 shrink-0 sm:w-56 {!isList(tab) || inFlow ? 'invisible' : ''}">
 						<Search class="text-muted-foreground absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
 						<Input class="h-8 pl-8" placeholder="Filter  /" bind:value={query} bind:ref={filter} />
 					</div>
@@ -543,6 +547,11 @@
 							{/if}
 						</Tabs.Content>
 					{/each}
+					<Tabs.Content value="netx" data-tab="netx" class="h-full">
+						{#if connection.state === 'connected'}
+							<NetworkExplorer bind:this={explorer} {profile} {region} />
+						{/if}
+					</Tabs.Content>
 					<Tabs.Content value="cost" data-tab="cost" class="h-full">
 						{#if connection.state === 'connected'}
 							<CostOverview bind:this={cost} {profile} {now} />
@@ -577,10 +586,10 @@
 				<span><Kbd>f</Kbd> flow graph</span>
 				<span><Kbd>Esc</Kbd> zones</span>
 			{/if}
-			{#if tab !== 'cost' && !inFlow}
+			{#if isList(tab) && !inFlow}
 				<span><Kbd>d</Kbd> {detailsOpen ? 'close details' : 'details'}</span>
 			{/if}
-			{#if tab !== 'cost'}<span><Kbd>/</Kbd> filter</span>{/if}
+			{#if isList(tab)}<span><Kbd>/</Kbd> filter</span>{/if}
 			<span><Kbd>r</Kbd> refresh</span>
 			{#if !detailsOpen}<span class="hidden lg:inline"><Kbd>Esc</Kbd> back</span>{/if}
 			<span class="ml-auto"><Kbd>?</Kbd> help</span>

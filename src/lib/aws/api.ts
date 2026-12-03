@@ -294,9 +294,38 @@ export type FlowKind =
   | "lambda"
   | "service"
   | "action"
-  | "note";
+  | "note"
+  | "vpc"
+  | "subnet"
+  | "securitygroup"
+  | "gateway"
+  | "route";
 
 export type FlowTone = "ok" | "pending" | "off" | "bad";
+
+/** What a simulation needs to know about a node (see `NetInfo` in flow.rs). */
+export interface NetInfo {
+  profile: string;
+  region: string;
+  securityGroups: string[];
+  subnets: string[];
+  vpc: string | null;
+  scheme: string | null;
+  lbType: string | null;
+  lbInterfaces: string | null;
+  port: number | null;
+  ports: number[];
+  protocol: string | null;
+  targetType: string | null;
+  preserveClientIp: boolean | null;
+  state: string | null;
+  addresses: string[];
+}
+
+export interface RouteInfo {
+  order: number;
+  conditions: [string, string[]][];
+}
 
 export interface FlowNode {
   /** A node sent again replaces the earlier one. */
@@ -310,6 +339,7 @@ export interface FlowNode {
   account: string | null;
   /** Hops from the record. */
   depth: number;
+  net: NetInfo | null;
 }
 
 export interface FlowEdge {
@@ -319,6 +349,9 @@ export interface FlowEdge {
   tone: FlowTone | null;
   /** Leads into another account. */
   cross: boolean;
+  port: number | null;
+  /** From a listener: the rule that leads here. */
+  route: RouteInfo | null;
 }
 
 export interface FlowUpdate {
@@ -352,4 +385,80 @@ export function traceRecord(
     },
     onUpdate: new Channel<FlowUpdate>(onUpdate),
   });
+}
+
+/** A network explorer search result: one networking resource in one account. */
+export interface NetItem {
+  kind: "vpc" | "subnet" | "sg" | "alb" | "nlb" | "gwlb" | "clb" | "tg" | "igw" | "nat";
+  /** ID, ARN, or `classic/<name>`. */
+  id: string;
+  name: string;
+  detail: string;
+  vpc: string | null;
+  profile: string;
+  account: string;
+  region: string;
+  /** More text the search matches: DNS names, CIDRs, addresses. */
+  terms: string[];
+}
+
+export interface NetSearchUpdate {
+  items: NetItem[];
+  /** `[profile, account ID]`, sent once. */
+  accounts: [string, string][] | null;
+  skipped: [string, string][] | null;
+  done: boolean;
+}
+
+/** Lists the networking resources of every account (one profile each) in `region`. */
+export function searchNetwork(
+  profile: string,
+  region: string,
+  onUpdate: (update: NetSearchUpdate) => void,
+): Promise<void> {
+  return invoke("aws_network_search", {
+    profile,
+    region,
+    onUpdate: new Channel<NetSearchUpdate>(onUpdate),
+  });
+}
+
+/** Draws what a search result leads to, step by step. */
+export function traceNetwork(
+  item: NetItem,
+  onUpdate: (update: FlowUpdate) => void,
+): Promise<void> {
+  return invoke("aws_network_flow", {
+    start: { kind: item.kind, id: item.id, profile: item.profile, region: item.region },
+    onUpdate: new Channel<FlowUpdate>(onUpdate),
+  });
+}
+
+/** What to send through a graph. */
+export interface Packet {
+  source: string;
+  port: number | null;
+  host: string | null;
+  path: string | null;
+}
+
+export type Reach = "pass" | "blocked" | "unknown" | "ends" | "unreached";
+export type PathState = "taken" | "maybe" | "skipped" | "blocked";
+
+export interface Simulation {
+  nodes: { id: string; reach: Reach; reason: string | null; checks: [string, string][] }[];
+  edges: { from: string; to: string; path: PathState; reason: string | null }[];
+  summary: string;
+  reached: number;
+  blocked: number;
+  errors: string[];
+}
+
+/** Sends `packet` through the graph; reads the security groups and network ACLs it needs. */
+export function simulate(
+  nodes: FlowNode[],
+  edges: FlowEdge[],
+  packet: Packet,
+): Promise<Simulation> {
+  return invoke("aws_simulate", { nodes, edges, packet });
 }

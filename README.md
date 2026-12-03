@@ -38,6 +38,20 @@ Desktop app: Rust core + Tauri v2 GUI (SvelteKit, Tailwind CSS, shadcn-svelte).
   the profile's own account (a load balancer, a hosted zone, a public address) is looked for in
   the accounts of every other profile in `~/.aws/config`, one profile per account; such nodes
   carry the account, and profiles that cannot sign in are listed as not searched. Read-only.
+  **Network Explorer** (under Networking, or `:netx`) searches the VPCs, subnets, security groups,
+  load balancers (ALB, NLB, gateway, classic), target groups and internet and NAT gateways of
+  every account (one profile per account) in the page's region, by name, ID, CIDR, DNS name,
+  profile or account; each result shows the account it is in. `Enter` draws where it leads, as the
+  Route 53 flow does: a load balancer's listeners, rules, target groups and targets (followed into
+  load balancers behind them); a VPC's gateways, load balancers and subnets; a subnet's routes and
+  what is in it; what uses a security group. In any flow graph, `s` **simulates** traffic from a
+  source IP (and optionally a port, host and path): it checks the load balancer's scheme,
+  listener ports, listener rules in order, security groups (inbound, and the load balancer's
+  outbound to targets), network ACLs, instance state and target health hop by hop, with the
+  address each target sees (an ALB's own; the client's through an NLB with client IP
+  preservation). The path taken is lit, possible paths (a rule tests a host or path not given)
+  are amber, and where it stops is red with the reason. Return traffic and prefix lists are not
+  checked (a hop that needs a prefix list shows as not sure).
 - **GitHub Actions**: sign in with a token (from the GitHub CLI, `GH_TOKEN`, or one you paste,
   kept in the macOS Keychain), pick a repository, then follow its workflow runs, each run's
   jobs and steps, and job logs. Runs in progress update by themselves. Read-only.

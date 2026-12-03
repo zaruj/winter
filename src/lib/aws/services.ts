@@ -5,6 +5,7 @@ import Database from "@lucide/svelte/icons/database";
 import Globe from "@lucide/svelte/icons/globe";
 import HardDrive from "@lucide/svelte/icons/hard-drive";
 import Network from "@lucide/svelte/icons/network";
+import Radar from "@lucide/svelte/icons/radar";
 import Server from "@lucide/svelte/icons/server";
 import Shield from "@lucide/svelte/icons/shield";
 import Wallet from "@lucide/svelte/icons/wallet";
@@ -12,8 +13,8 @@ import Workflow from "@lucide/svelte/icons/workflow";
 import type { Component } from "svelte";
 import type { AwsKind } from "./api.js";
 
-/** What the account page can show: a resource list, or the cost overview. */
-export type View = AwsKind | "cost";
+/** What the account page can show: a resource list, the network explorer or the cost overview. */
+export type View = AwsKind | "netx" | "cost";
 
 /** An AWS service the account page can show, with the names `:` accepts for it. */
 export interface Service {
@@ -109,6 +110,13 @@ export const SERVICES: Service[] = [
     global: true,
   },
   {
+    kind: "netx",
+    label: "Network Explorer",
+    icon: Radar,
+    names: ["netx", "explorer", "network", "net", "trace", "simulate"],
+    description: "Search networking in every account, graph it, simulate traffic",
+  },
+  {
     kind: "cost",
     label: "Cost overview",
     icon: Wallet,
@@ -125,14 +133,14 @@ export const GROUPS: { label: string; kinds: View[] }[] = [
   { label: "Storage", kinds: ["s3", "ebs"] },
   { label: "Databases", kinds: ["rds"] },
   { label: "Analytics", kinds: ["msk"] },
-  { label: "Networking", kinds: ["vpc", "sg", "elb", "route53"] },
+  { label: "Networking", kinds: ["vpc", "sg", "elb", "route53", "netx"] },
   { label: "Billing", kinds: ["cost"] },
 ];
 
 export const ORDER: View[] = GROUPS.flatMap((g) => g.kinds);
 
 /** The resource lists, in sidebar order. */
-export const LISTS = ORDER.filter((k): k is AwsKind => k !== "cost");
+export const LISTS = ORDER.filter((k): k is AwsKind => k !== "cost" && k !== "netx");
 
 export const serviceOf = (kind: View) =>
   SERVICES.find((s) => s.kind === kind)!;

@@ -10,8 +10,10 @@ mod cost;
 mod detail;
 mod flow;
 mod inventory;
+mod network;
 mod profiles;
 mod resources;
+mod simulate;
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -26,13 +28,17 @@ use tokio::sync::{Mutex, OnceCell};
 
 pub use cost::{CostOverview, DailyCost, ServiceCost};
 pub use detail::{Section, Table};
-pub use flow::{DnsRecord, FlowEdge, FlowKind, FlowNode, FlowTone, FlowUpdate, RecordRef};
+pub use flow::{
+    DnsRecord, FlowEdge, FlowKind, FlowNode, FlowTone, FlowUpdate, NetInfo, RecordRef, RouteInfo,
+};
 pub use inventory::{Bucket, DbInstance, EbsVolume, HostedZone, MskCluster, SecurityGroup, Vpc};
+pub use network::{NetItem, NetSearchUpdate, NetStart};
 pub use profiles::{ProfileInfo, list_profiles};
 pub use resources::{
     Ec2Instance, Ec2InstanceDetail, Ec2Interface, Ec2Volume, EksCluster, LoadBalancer,
     SecurityGroupRef,
 };
+pub use simulate::{EdgeVerdict, NodeVerdict, Packet, PathState, Reach, Simulation};
 
 use crate::{Error, Result};
 
